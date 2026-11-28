@@ -385,6 +385,50 @@ class SettingsDialog(QDialog):
         for w in (self.chk_mem, self.chk_proj, self.chk_shot, self.chk_voice):
             box.addWidget(w)
 
+        box_th = self._section(outer, "深度思考（像 DeepSeek 的「思考」开关）")
+        self.chk_think = QCheckBox("开启深度思考：先想再答，聊天流里会出现可折叠的思考区")
+        self.chk_think.setChecked(bool(f.get("thinking", True)))
+        box_th.addWidget(self.chk_think)
+        row_th = QHBoxLayout()
+        row_th.addWidget(QLabel("思考强度"))
+        self.cmb_effort = QComboBox()
+        self.cmb_effort.addItem("low · 想得少，快", "low")
+        self.cmb_effort.addItem("medium · 平衡", "medium")
+        self.cmb_effort.addItem("high · 想得深，慢", "high")
+        cur = str(f.get("thinking_effort", "medium"))
+        for i in range(self.cmb_effort.count()):
+            if self.cmb_effort.itemData(i) == cur:
+                self.cmb_effort.setCurrentIndex(i)
+        row_th.addWidget(self.cmb_effort)
+        row_th.addStretch(1)
+        box_th.addLayout(row_th)
+        self._hint(
+            box_th,
+            "OpenRouter 走 reasoning.effort；DashScope / 硅基流动 / 本地 vLLM 走 enable_thinking；"
+            "deepseek-reasoner、o1/o3 这类本身就是思考模型，关掉也只影响显示。\n"
+            "关掉后不会再把思考内容显示出来，能省一部分输出 token。",
+        )
+
+        box_ws = self._section(outer, "联网搜索（像 DeepSeek 客户端的联网问答）")
+        self.chk_web = QCheckBox("开启联网搜索：回答前先搜一遍、读几篇正文，再带 [1][2] 引用作答")
+        self.chk_web.setChecked(bool(f.get("web_search", False)))
+        box_ws.addWidget(self.chk_web)
+        row_ws = QHBoxLayout()
+        row_ws.addWidget(QLabel("每次读几篇正文"))
+        self.spin_pages = QSpinBox()
+        self.spin_pages.setRange(1, 5)
+        self.spin_pages.setValue(int(f.get("search_pages", 3) or 3))
+        self.spin_pages.setSuffix(" 篇")
+        row_ws.addWidget(self.spin_pages)
+        row_ws.addStretch(1)
+        box_ws.addLayout(row_ws)
+        self._hint(
+            box_ws,
+            "不需要任何搜索 API Key：中文走 360 / 百度、英文走 Bing RSS，"
+            "自动挑最相关的一份结果，再把正文抽出来喂给模型。\n"
+            "普通对话模式会在回答前自动搜；工作 Agent 模式里模型可以自己调 web_search 工具。",
+        )
+
         box2 = self._section(outer, "数据在哪")
         self._hint(
             box2,
@@ -677,6 +721,10 @@ class SettingsDialog(QDialog):
             "projects": self.chk_proj.isChecked(),
             "screenshot": self.chk_shot.isChecked(),
             "voice": self.chk_voice.isChecked(),
+            "thinking": self.chk_think.isChecked(),
+            "thinking_effort": self.cmb_effort.currentData(),
+            "web_search": self.chk_web.isChecked(),
+            "search_pages": self.spin_pages.value(),
         })
         cloud = dict(self.cfg.get("cloud") or {})
         cloud.update({

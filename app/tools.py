@@ -237,21 +237,18 @@ def _search_ddg(query: str, limit: int) -> List[Dict[str, str]]:
 
 
 def do_web_search(query: str, max_results: int = 5) -> str:
-    limit = max(1, min(int(max_results or 5), 10))
-    errors = []
-    for name, fn in (("Bing", _search_bing), ("DuckDuckGo", _search_ddg)):
-        try:
-            items = fn(query, limit)
-            if items:
-                lines = [f"搜索「{query}」的结果："]
-                for i, it in enumerate(items, 1):
-                    lines.append(f"{i}. {it['title']}\n   {it['url']}\n   {it['snippet']}")
-                return "\n".join(lines)
-        except Exception as e:
-            errors.append(f"{name}: {e}")
-    if errors:
-        return "搜索失败（网络可能受限）：" + "；".join(errors) + "\n可以换个关键词，或者直接告诉我你手头的资料。"
-    return f"搜索「{query}」没有返回结果，换个更具体的词再试。"
+    """联网搜索：多引擎轮询取最相关的一份，再读前几篇正文，返回带编号的资料。"""
+    from . import websearch as ws
+
+    limit = max(1, min(int(max_results or 5), 8))
+    try:
+        g = ws.gather(query, count=limit, pages=min(3, limit))
+    except Exception as e:
+        return f"搜索失败：{type(e).__name__}: {e}"
+    if not g.get("results"):
+        return (f"搜索「{query}」没有拿到结果（可能被限流或网络受限），"
+                f"换个更具体的词再试，或者直接用你手头的资料。")
+    return ws.to_context(g)
 
 
 # ---------------------------------------------------------------- 文件工具

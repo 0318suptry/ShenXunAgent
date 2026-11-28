@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
+from urllib.parse import urlparse
 
 import requests
 
@@ -196,6 +197,8 @@ def stream_chat_completion(
     max_tokens: int = 2048,
     on_delta: Optional[Callable[[str, str], None]] = None,
     timeout: int = 300,
+    thinking: bool = False,
+    effort: str = "medium",
 ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     """
     流式发一次对话请求，返回 (assistant message, usage)。
@@ -204,6 +207,12 @@ def stream_chat_completion(
       kind = "reasoning"  思考过程（DeepSeek 的 reasoning_content 等）
       kind = "content"    正文 token
     即使拿不到 reasoning 字段，正文也会正常流式输出。
+
+    thinking=True 时按各家接口的写法要“深度思考”：
+      OpenRouter  → reasoning: {enabled, effort}
+      DashScope / 硅基流动 / vLLM → enable_thinking: true
+      DeepSeek-R1 类模型本身就在思考，不需要额外参数
+    thinking=False 时顺手把 reasoning 增量丢掉，前端不会冒出思考区。
 
     工具调用是增量的：每个 delta 只带一小段 arguments，这里按 index 累积，
     流结束后再拼成完整的 tool_calls 交给 Agent 循环。
@@ -222,6 +231,21 @@ def stream_chat_completion(
     }
     if tools:
         payload["tools"] = tools
+
+    host = (urlparse(normalize_base_url(base_url)).netloc or "").lower()
+    model_l = (model or "").lower()
+    is_reasoner = any(x in model_l for x in ("reasoner", "r1", "thinking", "o1", "o3", "o4"))
+    want_reasoning = bool(thinking) and not is_reasoner
+    try:
+        if "openrouter" in host:
+            payload["reasoning"] = {"enabled": bool(thinking), "effort": effort}
+        elif want_reasoning and any(k in host for k in ("dashscope", "aliyuncs", "siliconflow", "localhost", "127.0.0.1", "vllm")):
+            payload["enable_thinking"] = True
+        elif want_reasoning and is_reasoner:
+            payload["reasoning_effort"] = effort
+    except Exception:
+        pass
+    show_reasoning = bool(thinking) or is_reasoner
 
     last_err: Optional[Exception] = None
     for attempt in range(3):
@@ -242,7 +266,7 @@ def stream_chat_completion(
                 def dispatch(parts: List[Tuple[str, str]]) -> None:
                     for kind, piece in parts:
                         (reasoning_parts if kind == "reasoning" else content_parts).append(piece)
-                        if on_delta:
+                        if on_delta and (kind == "content" or show_reasoning):
                             on_delta(kind, piece)
 
                 for raw in resp.iter_lines(decode_unicode=False):
@@ -277,7 +301,7 @@ def stream_chat_completion(
                     )
                     if reasoning:
                         reasoning_parts.append(reasoning)
-                        if on_delta:
+                        if on_delta and show_reasoning:
                             on_delta("reasoning", reasoning)
 
                     chunk = delta.get("content")

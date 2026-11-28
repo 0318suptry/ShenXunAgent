@@ -60,6 +60,10 @@ DEFAULTS: Dict[str, Any] = {
         "projects": True,       # 左侧项目栏（一个项目 = 一个工作目录）
         "screenshot": True,     # 截图提问
         "voice": True,          # 麦克风 / 音频转写
+        "thinking": True,       # 深度思考：向模型要 reasoning，并在聊天流里显示可折叠思考区
+        "thinking_effort": "medium",   # 思考强度 low / medium / high（支持 reasoner 的接口才认）
+        "web_search": False,    # 联网搜索：问答前先搜一遍、读几篇正文再作答
+        "search_pages": 3,      # 搜索时读几篇正文
     },
     "persona": {
         "name": "深寻",         # 人设卡片里的角色名

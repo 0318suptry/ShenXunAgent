@@ -1741,14 +1741,35 @@ class App(QMainWindow):
             self.bridge.event.emit("done", "", {})
 
     def _run_chat(self, text: str, backend: Dict[str, str], images: Optional[List[str]] = None) -> None:
-        """普通对话模式：不经过 Agent 引擎，直接走真流式 SSE —— 一个字一个字吐出来。"""
+        """普通对话模式：不经过 Agent 引擎，直接走真流式 SSE —— 一个字一个字吐出来。
+
+        开了「联网搜索」就先搜一遍、读几篇正文，把资料塞进提示词，再让模型带着 [1][2]
+        编号作答（和 DeepSeek 客户端的联网问答一个路子）。
+        """
         from .persona import build_chat_prompt
+        from . import websearch as wsmod
 
         self.bridge.event.emit("turn_start", "", {})
+
+        feats = self.cfg.get("features") or {}
+        search_block = ""
+        if feats.get("web_search"):
+            q = re.sub(r"^(请|帮我|麻烦|能不能|可以)?(联网)?(搜索|查一下|查查|搜一下)[：:，,\s]*", "", text).strip()
+            q = (q or text).replace("\n", " ")[:120]
+            self.bridge.event.emit("head", "联网搜索", {"color": ACCENT})
+            self.bridge.event.emit("status", f"正在搜索「{q}」…", {})
+            try:
+                g = wsmod.gather(q, count=6, pages=int(feats.get("search_pages", 3) or 3))
+                search_block = wsmod.to_context(g)
+                self.bridge.event.emit("info", "🌐 " + wsmod.brief(g), {})
+            except Exception as e:
+                self.bridge.event.emit("info", f"🌐 联网搜索失败：{type(e).__name__}", {})
+
         hist = list(getattr(self.agent, "history", []) or [])[-16:]
-        messages: List[Dict[str, Any]] = [
-            {"role": "system", "content": build_chat_prompt(bool(self.cfg.get("use_persona", False)))}
-        ]
+        sys_prompt = build_chat_prompt(bool(self.cfg.get("use_persona", False)))
+        if search_block:
+            sys_prompt += "\n\n" + search_block
+        messages: List[Dict[str, Any]] = [{"role": "system", "content": sys_prompt}]
         for m in hist:
             if m.get("content"):
                 messages.append({"role": m.get("role", "user"), "content": m["content"]})
@@ -1773,6 +1794,7 @@ class App(QMainWindow):
                 self.bridge.event.emit("token", piece, {})
 
         try:
+            self.bridge.event.emit("status", "思考中…" if feats.get("thinking", True) else "生成中…", {})
             stream_chat_completion(
                 backend["base_url"],
                 backend.get("api_key", ""),
@@ -1782,6 +1804,8 @@ class App(QMainWindow):
                 max_tokens=int(self.cfg.get("max_tokens", 2048)),
                 on_delta=on_delta,
                 timeout=240,
+                thinking=bool(feats.get("thinking", True)),
+                effort=str(feats.get("thinking_effort", "medium")),
             )
         except BackendError as e:
             self.bridge.event.emit("error", str(e), {})

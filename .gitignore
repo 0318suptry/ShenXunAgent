@@ -1,0 +1,31 @@
+# 打包产物
+dist/
+build/
+*.spec.bak
+
+# 运行时 / 模型 / 第三方源码
+runtime/
+vendor/
+llama/
+models/
+hermes_home/
+
+# 本机数据：配置里有 API Key，绝对不要提交
+config.json
+session.json
+persona.json
+.env
+projects/
+聊天记录及记忆/
+内置Python文件/
+Ollama必要启动库/
+适应兼容性为WindowsXP的DLL文件/
+
+# 日志与临时文件
+*.log
+*.png
+*.err
+*.out
+__pycache__/
+*.pyc
+_test_*.py

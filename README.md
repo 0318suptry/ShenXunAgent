@@ -1,1 +1,323 @@
-# ShenXunAgent深寻 ShenXun Agent  Windows 原生桌面 AI Agent
+# 深寻 · ShenXun Agent（Windows 本机版）
+
+一个真正能在你电脑上干活的桌面 Agent：选本地 GGUF、跑工具循环、右边看得见每一步。
+双击 `ShenXunAgent.exe` 就能用，不联网也能聊天，联网只服务于搜索工具。
+
+---
+
+## 最新一版：Agent 变成「可选」，设置收成一处（2026-11-28 第二次更新）
+
+工具栏现在只有四项：`模式下拉` · `⚙ 设置` · `启动本地推理` · `清空对话`。
+
+### 1. 两种模式，随时切
+
+| 模式 | 行为 | 适合 |
+|---|---|---|
+| **工作 Agent** | 交给 smolagents：先列步骤再动手，能读文件、写文件、跑 Python、联网搜 | 让它干活 |
+| **普通对话** | 不走 Agent 引擎，直接走 `/v1/chat/completions` 流式接口，只用知识和人设聊天，**不碰任何文件、不执行任何工具** | 闲聊、答疑、省 token |
+
+模式下拉就在工具栏；切换会立刻生效，并写进 `config.json` 的 `mode` 字段（`agent` / `chat`）。
+
+### 2. 一个设置窗口管全部（`app/settings.py`）
+
+| 页 | 内容 |
+|---|---|
+| 对话模式 | Agent 总开关、显示执行步骤、显示工具卡片、**逐字吐字**、速度统计、二次流式开关、吐字速度、保存会话、启动动画、最大步数、温度、单次最大字数、工作目录 |
+| 模型与 API | 后端切换（本地 GGUF / 云端 API）、GGUF 路径、上下文 / 线程 / GPU 层数 / 端口 / llama-server 路径；云端 base_url + key + 文本 / 图像 / 语音模型，三个「拉取」按钮直接读 `/v1/models` |
+| 功能开关 | 长期记忆、项目栏、截图提问、语音转写，以及「打开记忆目录 / 打开配置目录」 |
+| 人设卡片 | 角色名、对你的称呼、头像字、**人设正文可直接编辑**，可载入内置默认卡 / 从 txt 导入 / 导出 txt / 预览拼好的系统提示词 |
+| 运行环境 | 内置 Python 路径、11 个常用库检查（绿=已装 红=缺）、一键补全、额外装包、清华镜像 |
+
+人设卡存两份：`聊天记录及记忆/人设卡片.json`（桌面布局）或 `persona.json`（普通目录），并同步进 `config.json` 的 `persona` 段。
+改角色名 / 称呼时，内置卡里的「深寻」「遐蝶」会被自动替换，模型不会叫错人。
+
+### 3. 逐字吐字：这次是真做到了
+
+之前“看不到一字一句”的根因不是没开流式，而是**模型太快**：实测 nemotron 免费池把整段答复在 0.17 秒内一次性推完（15 个 delta 挤在同一瞬间），界面上一帧就已经是全文。
+
+现在的做法是「缓冲区 + 匀速放出」：
+
+1. 模型给多少字都先进队列（`AssistantMessage._pend_body / _pend_reason`）；
+2. 一个 16ms 的定时器按 `type_speed` 往外放字，思考区和正文各走各的队列；
+3. 积压超过 400 字自动加速（最多一帧 24 字），不会让你为了看动画干等；
+4. 设置里关掉「逐字吐字」就退回整块渲染；边打字边显示真实速度（多少字 / 每秒多少字）。
+
+普通对话模式本身还是一条真 SSE 流，所以它是“网络 token + 本地匀速放出”双保险。
+
+另外去掉了默认的「最终答复二次流式」——它为了顺滑会多打一次 API，反而让“半天不回”更明显；现在默认关闭，需要时在设置里打开。
+
+---
+
+## 一、Agent 引擎选型（2026-11-28 更新）
+
+### 0. 最终用的引擎
+
+| 项目 | 内容 |
+|---|---|
+| 引擎 | **smolagents 1.26.0**（HuggingFace 官方开源 Agent 框架，Apache-2.0） |
+| 接入位置 | `app/engine_smol.py`（`ToolCallingAgent` + `OpenAIServerModel` + `BridgeTool` 包装现有工具） |
+| 负责什么 | 工具调用、步数上限、参数校验、工具结果回填、错误重试、最终答案提交 |
+| 我们只提供 | 模型地址（本地 llama-server / 云端 OpenAI 兼容）、工具（`app/tools.py`）、事件回调（token/工具卡片/步骤） |
+
+### 0.1 为什么不是 Hermes Agent
+
+你上传的 `hermes-agent-main`（Nous Research，MIT）是完整产品级框架，我也实际装了依赖、跑到 `run_agent.AIAgent` 构造阶段，但它有两条硬门槛：
+
+1. **强制 ≥64K 上下文**：`ValueError: Model ... has a context window of 4,096 tokens, which is below the minimum 64,000 required by Hermes Agent.` 本机 7B Q4 在 CPU 上开 64K KV cache 内存吃不消，本地模式直接不可用；
+2. **依赖全部按 `python_version >= '3.14'` 门控**（openai/pydantic/fastapi/uvicorn/pywinpty/winrt 等），它是给自己那套 3.14 运行时 + PM + gateway 设计的，塞进 3.13 单文件壳需要替换整条运行时，不是“套壳”能解决的。
+
+所以只保留它的思路（工具循环交给成熟框架），实际换成同为大厂官方、轻量可打包的 smolagents。
+
+### 1. 早期壳子的参考项目
+
+| 项目 | 内容 |
+|---|---|
+| 仓库 | https://github.com/Maximilian-Winter/llama-cpp-agent |
+| 许可证 | MIT |
+| 定位 | 给本地 LLM 做结构化函数调用的轻量框架（早期 `app/agent.py` 的循环骨架参考它） |
+
+
+### 2. 它的 Agent 循环和工具调用怎么实现的
+
+核心在 `src/llama_cpp_agent/function_calling_agent.py` 的 `FunctionCallingAgent.generate_response()`，骨架很短：
+
+1. 把用户消息加入对话历史；
+2. 调 `intern_get_response()` → `LlamaCppAgent.get_chat_response()`，生成时挂上 `LlmStructuredOutputSettings`（由 Pydantic 工具模型自动生成的 GBNF 语法），所以模型只能吐出「函数名 + 参数」的合法 JSON，不会跑格式；
+3. 如果返回的是字符串 → 说明模型给了最终答复，结束循环；
+4. 如果返回的是函数调用列表 → 逐个执行（`tool_registry` 按名字找到 Pydantic 模型，实例化后调 `.run()`），把结果拼成一段 `Function Calling Results: ...` 文本，以 `tool` 角色塞回对话；
+5. 再问一次模型，重复 2–4；
+6. 终止条件有两个：模型直接输出文本，或者模型调用了内置的 `send_message` 工具（这个工具会把内容推给 UI 回调，然后 break）。
+
+工具注册就是把 Pydantic `BaseModel` 子类包成 `LlamaCppFunctionTool`，字段的 `Field(description=...)` 直接变成给模型看的参数说明。它还自带 `read_text_file` / `write_text_file` 这类基础文件工具。
+
+### 3. 为什么选它
+
+- **循环足够“素”**：没有 LangChain 那套抽象，200 行以内就能读明白，改起来不会牵一发动全身；你要求“保留稳定底层、只做必要修改”，这种小骨架最合适。
+- **本来就是为本地小模型设计的**：自带 GBNF 约束、`k_last_messages` 历史裁剪、`send_message` 终止约定，这些在云端 Chat API 项目里通常没有。
+- **MIT**：商用、改、闭源分发都没问题。
+- **纯 Python**：和你要求的技术栈一致，打包成 exe 不需要 Node/Electron。
+
+没选另外几个的原因：
+- `AtomicBot-ai/atomic-agent`（MIT，3597★）：TypeScript/Electron，功能很全，但改人设和界面等于重写一个前端，且体积大。
+- `rongxinzy/RongxinAI`（AGPL-3.0）：有桌面端 + GGUF，但 AGPL 对“可商用/闭源分发”不友好。
+- `llama.cpp`（MIT）：是推理引擎，不是 Agent；它被我当作**底层引擎**保留（见下）。
+- `Sentdex/minion`（MIT，单文件 coding agent）：很轻，但定位是终端 coding，没有 GUI，也不做多轮人设。
+
+### 4. 在它基础上改了哪些地方
+
+| 原项目 | 改造后 | 为什么 |
+|---|---|---|
+| `llama-cpp-python` 进程内推理 | `llama-server.exe` 子进程 + OpenAI `/v1/chat/completions` | llama-cpp-python 在 Windows 上要本地编译（或等不稳定的预编译轮子），PyInstaller 单文件打包极容易缺 DLL；llama-server 是官方预编译二进制，稳、可换 GPU 版本、还能开 `--jinja` |
+| GBNF 语法强制 JSON 函数调用 | OpenAI `tools` + `tool_calls` 协议（并保留文本 JSON 兜底解析） | 云端 API 和 llama-server 都原生支持同一套协议，一套循环吃两种后端；GBNF 只对本地有效，且不同模型模板差异大 |
+| `FunctionCallingAgent` 类 | `app/agent.py` 的 `Agent` 类（同样的 while 循环、工具结果回填、文本即终止） | 去掉对 llama-cpp-python 的硬依赖，事件改成回调，方便 GUI 显示每一步 |
+| 自带的 `read/write_text_file` 两个工具 | 5 个工具：`web_search` / `list_files` / `read_file` / `write_file` / `run_python`，全部限制在工作目录内 | 满足你要求的工具集；加路径越界检查，避免模型乱改系统文件 |
+| `system_prompt` 参数 | `app/persona.py` 注入深寻人设全文 + 行为规则 + 工具协议 | 人设一字不删 |
+| `k_last_messages_from_chat_history` 按条数裁剪 | 按上下文字符预算裁剪 + 会话落盘 | 本地上下文小，按条数裁容易一刀切掉关键信息 |
+| 无 UI（控制台回调） | `app/ui.py`：PySide6 聊天式界面 + 流式渲染 | 你要的图形界面；做成聊天软件的样子：气泡、头像、思考过程折叠、token 逐字出现、工具调用卡片 |
+
+> 说明：GUI 用的是 **PySide6（Qt6）**，不是 Tkinter。原因很实际——Tkinter 依赖 Tcl/Tk 数据文件，在精简 Python 环境下连窗口都建不起来，打包更容易踩坑；Qt 的 wheel 自带全部运行库，单文件打包稳定，样式也能精确控到 #4D6BFE。
+
+---
+
+## 二、项目目录结构
+
+```
+ShenXunAgent/
+├─ main.py                  # 入口，只负责把 app 拉起来
+├─ app/
+│  ├─ __init__.py
+│  ├─ config.py             # config.json / .env / 会话读写
+│  ├─ persona.py            # 深寻人设全文 + 行为规则 + 工具协议
+│  ├─ llm.py                # OpenAI 兼容流式客户端（SSE、思考字段、工具增量）
+│  ├─ server.py             # llama-server 子进程管理（--jinja、探活、停止）
+│  ├─ tools.py              # 5 个内置工具 + 工作目录沙箱
+│  ├─ agent.py              # Agent 循环（改造自 llama-cpp-agent，流式版）
+│  └─ ui.py                 # 聊天式界面：气泡 + 思考折叠 + 逐字输出 + 工具卡片
+├─ llama/                   # 把 llama.cpp 的 Windows 版解压到这里（llama-server.exe）
+├─ requirements.txt
+├─ .env.example             # 云端 API 的可选配置
+├─ build.bat                # 一键装依赖 + 打包
+└─ README.md                # 本文档
+```
+
+运行时会在 exe 同目录生成（如果你把 exe 放在只读目录，会自动改存 `%APPDATA%\ShenXunAgent`）：
+
+- `config.json`：模型路径、上下文、线程、端口、云端 key、工作目录
+- `session.json`：上次的对话历史
+- `llama_server.log`：llama-server 的输出日志（启动失败时先看它）
+
+---
+
+## 三、依赖清单
+
+| 依赖 | 版本 | 用途 |
+|---|---|---|
+| `requests` | 2.34.2 | 调本地 `/v1` 接口、云端 API、抓搜索页；没有它连不上模型 |
+| `PySide6-Essentials` | 6.9.2 | Qt6 界面库，窗口/控件/样式全在里面 |
+| `pyinstaller` | 6.22.3 | 只有打包时用，运行时不参与 |
+
+`llama-server.exe` 不是 pip 依赖，是 llama.cpp 官方 Release 里的预编译程序，放到 `llama\` 目录即可。
+
+---
+
+## 四、配置说明
+
+### 1. GGUF 模型怎么选
+
+- 格式认 `.gguf`，量化优先 **Q4_K_M**（体积和质量的平衡点）。
+- 你这台 16G 内存 + i5-12400 + 核显，建议：
+  - 想稳 + 中文好：Qwen2.5-7B-Instruct-Q4_K_M（约 4.4GB）
+  - 想要工具调用最听话：Hermes-2-Pro-Mistral-7B-Q4_K_M（约 4.1GB）
+  - 内存紧张 / 要同时开虚拟机：Qwen2.5-3B-Instruct-Q4_K_M（约 2GB）
+- 模型文件放哪都行，程序里「选择模型」会记住路径，没有写死。
+
+### 2. llama.cpp 怎么放
+
+去 llama.cpp 的 GitHub Releases 下载 **Windows x64 预编译包**（CPU 版或 Vulkan 版都行），解压后把整个文件夹里的 `llama-server.exe`（以及同目录的 DLL）放到：
+
+```
+ShenXunAgent\llama\
+```
+
+也可以在「本地设置 → llama-server」里直接指定 exe 路径，或者放进系统 PATH。
+
+### 3. 本地推理参数
+
+| 参数 | 默认 | 说明 |
+|---|---|---|
+| 上下文长度 `-c` | 4096 | 越大越吃内存；本地小模型别贪大，4096–8192 够用 |
+| CPU 线程 `-t` | 6 | i5-12400 是 6 核 12 线程，填 6 |
+| GPU 层数 `-ngl` | 0 | 核显建议先 0；有独显可以拉到 99 试试 |
+| 端口 | 18080 | 被占用会自动换一个 |
+| `--jinja` | 强制开启 | 不开就没有聊天模板和工具调用，这一条不能省 |
+
+启动命令实际是这样（程序自动拼）：
+
+```
+llama-server.exe -m 你的模型.gguf --host 127.0.0.1 --port 18080 -c 4096 -t 6 -ngl 0 --jinja
+```
+
+### 4. 可选云端 API
+
+两种方式，二选一：
+
+1. 界面里点「云端设置」，填 Base URL / API Key，点「拉取模型」从 `/v1/models` 读列表；
+2. 复制 `.env.example` 为 `.env`，填：
+
+```
+OPENAI_BASE_URL=https://api.deepseek.com/v1
+OPENAI_API_KEY=你的key
+OPENAI_MODEL=deepseek-chat
+```
+
+「拉取模型」的规则：
+
+- 默认勾选「只看免费模型」。判断依据是 OpenRouter 那套 `pricing` 字段（prompt / completion 都是 0 才算免费），拉下来会自动排在前面并只显示免费的；
+- 服务端不返回价格信息时（DeepSeek 官方、大多数本地兼容服务），无法判断免费与否，会列出全部并在状态行说明；
+- 列表可编辑，拉不到想要的名字就手动敲。
+
+**图像模型**：同一个 Base URL / Key 下再填一个图像模型名（比如 `gpt-image-1` 或其它 OpenAI 兼容的生图模型），Agent 就多了一个 `generate_image` 工具。它走 `/v1/images/generations`，把图存到工作目录 `images\` 里，并在聊天流的工具卡片里直接显示缩略图。不填图像模型也不影响文字对话，只是这个工具会返回提示让你先配置。
+
+`.env` 只是兜底，`config.json` 里填过的值优先。云端只在你主动切换后端时才会用到，本地模式完全不发外部请求（除了你让它搜索、生图）。
+
+---
+
+## 五、界面说明
+
+就是聊天软件的样子：
+
+- **遐蝶**的消息靠右、蓝色气泡；**深寻**的消息靠左，带「深」字圆头像和名字；操作类提示（第几步、切换模型）居中灰字。
+- **思考过程**：两条通道都认——模型返回 `reasoning_content`（DeepSeek、部分 Qwen 在 `--jinja` 下走这个字段），或者正文里用 `...` 包起来（DeepSeek-R1-Distill 系列就是这种），都会被拆进独立思考区，不会混在回答里。正文一开始输出，思考区自动收起，点「已思考（点击展开）」能翻回去看。
+- **逐字输出**：正文是流式的，一个 token 一个 token 往外冒，末尾有 `▍` 光标，生成完自动去掉。
+- **工具调用**：以卡片形式插在对话流里——调了什么工具、参数、真实返回；返回太长只显示前 6 行，点「展开返回内容」看全部。
+- 输入框 `Ctrl+Enter` 发送，`Enter` 换行；窗口底部状态栏显示后端、模型、当前在做什么。
+
+## 六、本地运行步骤
+
+```bat
+cd /d D:\工作区\Doubao\chats\2026-11-27\ShenXunAgent
+
+python -m pip install -r requirements.txt
+
+python main.py
+```
+
+进去之后：
+
+1. 点「选择模型」挑 `.gguf`；
+2. 点「启动本地推理」，等状态变成「就绪」（首次加载几十秒）；
+3. 在左下输入框里说人话，`Ctrl+Enter` 发送；
+4. 工具调用会以卡片插进对话流：调了什么、参数、真实返回（长的可展开）。
+
+---
+
+## 七、打包成单文件 exe
+
+```bat
+cd /d D:\工作区\Doubao\chats\2026-11-27\ShenXunAgent
+
+python -m PyInstaller --noconfirm --onefile --windowed --clean ^
+  --name ShenXunAgent ^
+  --icon assets\icon.ico ^
+  --add-data "assets;assets" ^
+  --exclude-module tkinter ^
+  --exclude-module unittest ^
+  main.py
+```
+
+产物：`dist\ShenXunAgent.exe`（约 60–90MB，Qt 运行库全在里面）。
+
+图标说明：`assets\icon.png` 是原始图（鲸尾 + `<>` 徽章），`assets\icon.ico` 由 Pillow 从它生成多尺寸（16/24/32/48/64/128/256）。
+
+- `--icon` 决定 exe 在资源管理器、桌面、任务栏里显示的图标；
+- `--add-data "assets;assets"` 把图标打进包内，程序运行时从 `_MEIPASS\assets\icon.ico` 读出来，用于窗口左上角和任务栏图标；
+- 换图标只需替换 `assets\icon.png`，再跑一次生成 ico 的那行 Pillow 代码，然后重新打包。
+
+**内置运行库不进 exe**：`runtime\`（约 190MB，自带 Python 3.13 + numpy/pandas/matplotlib/openpyxl/python-docx/bs4/lxml/pypdf/requests/Pillow/pyperclip + pip）放在 exe 同级目录。编译时把整个 runtime 塞进单文件 exe 的话，每次冷启动都要解压 190MB，会慢到不能忍，所以按 llama-server 的老规矩，跟着 exe 一起发。
+
+注意事项：
+
+1. **必须在 Windows 上打包**，交叉打包不行。
+2. `--windowed` 去掉黑框控制台；调试阶段可以先不用它，这样报错能看见。
+3. onefile 每次启动要先解压到临时目录，**冷启动 3–6 秒**是正常的，不是卡死。
+4. 杀毒软件可能对“单文件 + 自解压”敏感，误报就加白名单；别用奇怪的名字。
+5. `llama-server.exe` **没有**打进 exe：它是独立进程，还有 CPU/Vulkan/CUDA 不同版本，塞进去只会让包变成几百 MB 且换不了后端。发布时把 `llama\` 文件夹和 exe 放一起。
+6. 打包后不要删 `build\`、`ShenXunAgent.spec` 以外的源码，改代码重新打包时直接复用 spec 更快。
+7. 如果要把 exe 发给别人：`ShenXunAgent.exe` + `llama\` + 自己的 gguf（模型太大就别带了，让对方自己选）。
+
+---
+
+## 八、打包后 exe 使用说明
+
+1. 双击 `ShenXunAgent.exe`，首次启动会在同目录生成 `config.json`。
+2. 第一次用：选模型 → 启动本地推理 → 聊天。
+3. 想换模型：随时点「选择模型」，换完重新「停止推理 / 启动本地推理」。
+4. 想让它处理文件：点「工作目录」，选一个文件夹（比如 `D:\工作区`），之后它读写文件都被限制在这个目录里。
+5. 工具卡片是给你查账用的：模型说要做什么、实际调了什么、工具真实返回了什么，全在对话里；它要是吹牛，你一眼能看出来。
+6. 关掉窗口 = 停掉 llama-server 子进程 + 保存这次对话；下次打开会接着上次的上下文。
+7. 想清空记忆：点「清空对话」。
+8. 输入栏左边「＋」：截图提问（把窗口藏起来抓全屏）/ 上传图片 / 上传音频转文字。图片会作为多模态内容发给当前文本模型，所以后端必须是云端、模型要能看图。
+9. 「🎤」：点一下开始录音，再点一下结束，自动转文字填进输入框（走云端 `/v1/audio/transcriptions`，用的是「语音模型」那一栏）。
+10. 「运行环境」：看内置 runtime 在哪、11 个常用库哪些缺，「一键补全运行库」按清华镜像补齐，也能自己填包名装。
+
+---
+
+## 十、启动动画 / 加载进度 / 吐字速度 / 内置运行库
+
+- **人设默认关闭**：系统提示词只用中性《工作规则 + 工具协议》（约 880 字），模型不知道「深寻」是谁，按标准桌面助手干活。想要角色扮演就点工具栏「人设：关」切成「人设：深寻」，配置项 `use_persona`，下一条消息生效。开着人设时提示词约 3075 字，本地小模型会多耗 token，这就是默认关掉的原因。- 启动和加载模型时弹同一个开屏：白鲸从右上角游进深海徽标的逐帧动画（用户视频按 12fps 抽成 61 帧 jpg，放在 `assets\whale\`，**只取画面、不带背景音乐**），下面一行 `⏱ 正在唤醒深寻… 0:03` 计时 + 进度条 + 百分比。
+- llama-server 本身**不吐加载进度**，所以进度条按启动耗时渐近估算（最多 90%），服务真正就绪才跳 100% 并关闭——是估算，不是假装的实时。
+- 每条回复气泡底部有一行速度：生成中实时刷新 `⚡ 128 token · 4.2s · ≈30.5 tok/s`，结束后冻结成 `⚡ 共 128 token · 4.2s · ≈30.5 tok/s`。token 按 SSE delta 计（OpenAI 兼容接口一个 delta 基本就是一个 token），所以前面加了 `≈`。
+- 内置运行库：`runtime\` 自带 Python 3.13（36MB 基础 + 第三方库），`run_python` 优先用它，不依赖系统 Python。
+- 库清单：numpy、pandas、matplotlib、openpyxl、python-docx、beautifulsoup4、lxml、pyperclip、pypdf、requests、pillow，外加 pip 以便「一键补全」。
+- `runtime\` 要跟 exe 放一起；删了它程序照样能开，只是 `run_python` 会退回系统 Python。
+- 换开屏动画：把视频抽帧覆盖 `assets\whale\f_*.jpg`，再重新打包即可（帧数、尺寸不限，程序按文件名顺序播）。
+
+---
+
+## 九、已知边界（没做的部分，按约束不擅自加）
+
+- 思考过程能不能单独显示，取决于模型：云端 DeepSeek 会给 `reasoning_content`，本地 Qwen3 之类在支持时也会给；如果模型把思考直接写在正文里，那就只能跟着正文一起流出来，程序不会硬拆。
+- 点「中断」不会立刻掐断当前这一句生成：流式请求没法安全半路取消，它会把当前这句吐完再停，然后不再进入下一步。
+- 没有 RAG / 向量库：你没要求。多模态只做了「提问带图」（图片随这一轮发给能看图的云端模型，历史里只留文字占位），不支持生成图之外的图像编辑。
+- `run_python` 优先跑**内置 runtime**（`runtime\python.exe`，带 numpy/pandas 等 11 个常用库），找不到才退回系统 Python；两条路都跑不了时会给明确错误，不会假装跑过。
+- 本地小模型的工具调用能力参差不齐：它可能把调用写成一段 JSON 文本，`agent.py` 里做了兜底解析；如果还是不行，换 Hermes 系列或把 temperature 调低。

@@ -1,0 +1,11 @@
+# 运行依赖（程序本体只需要这些）
+requests==2.34.2            # HTTP：调用本地 /v1 接口、云端 OpenAI 兼容接口、联网搜索
+PySide6-Essentials==6.9.2   # Qt6 界面库（窗口、控件、样式），打包时会被一起塞进 exe
+sounddevice==0.5.6          # 麦克风录音兜底（Essentials 版没有 QtMultimedia），自带 PortAudio DLL
+smolagents==1.26.0          # 主力 Agent 引擎（HuggingFace 官方开源框架）：工具调用/步数/错误回填
+
+# 可选但推荐：看图（图片塞进对话时把 base64 转成 PIL.Image），也用来生成 assets\icon.ico
+pillow>=10.0.0
+
+# 仅打包时需要，程序本身不 import 它
+pyinstaller==6.22.3         # 把 main.py 打成单文件 exe

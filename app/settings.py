@@ -1,0 +1,713 @@
+# -*- coding: utf-8 -*-
+"""
+统一设置面板：把所有零散开关收进一个窗口（左右分栏，像豆包/微信的设置）。
+
+分五页：
+  1. 对话模式   —— Agent 工作模式（会调工具干活）/ 普通对话，以及步骤、工具卡片、逐字吐字
+  2. 模型与 API —— 本地 GGUF 参数 + 云端 API（base_url / key / 文本·图像·语音模型，可拉取列表）
+  3. 功能开关   —— 记忆、项目栏、截图、语音
+  4. 人设卡片   —— 角色名 / 对用户的称呼 / 人设正文，可直接编辑、导入导出、预览
+  5. 运行环境   —— 内置 Python 与常用库检查、一键补全
+"""
+from __future__ import annotations
+
+import os
+import subprocess
+import threading
+from copy import deepcopy
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QFont
+from PySide6.QtWidgets import (
+    QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout,
+    QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPlainTextEdit,
+    QPushButton, QSpinBox, QTabWidget, QVBoxLayout, QWidget,
+)
+
+from . import config as cfgmod
+from . import persona as personamod
+from .llm import filter_models, list_remote_models
+
+ACCENT = "#4D6BFE"
+ACCENT_DIM = "#35499B"
+TEXT = "#E8EEFC"
+MUTED = "#8EA3C8"
+PANEL = "#101A2C"
+PANEL2 = "#16233A"
+GREEN = "#3ED598"
+RED = "#FF6B7A"
+
+CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
+
+LIB_IMPORT = {
+    "numpy": "numpy", "pandas": "pandas", "matplotlib": "matplotlib",
+    "openpyxl": "openpyxl", "python-docx": "docx", "beautifulsoup4": "bs4",
+    "lxml": "lxml", "pyperclip": "pyperclip", "pypdf": "pypdf",
+    "requests": "requests", "pillow": "PIL",
+}
+
+
+class SettingsDialog(QDialog):
+    """一个窗口管全部设置。保存后返回 True，调用方自己应用配置。"""
+
+    def __init__(self, cfg: Dict[str, Any], parent=None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("设置 · ShenXun Agent")
+        self.resize(880, 660)
+        self.setMinimumSize(760, 560)
+        self.cfg = deepcopy(cfg)
+        self._persona = personamod.load_persona()
+        self._model_cache: List[Dict[str, Any]] = []
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(16, 14, 16, 12)
+        lay.setSpacing(10)
+
+        title = QLabel("设置")
+        title.setStyleSheet(f"color:{TEXT}; font-size:17px; font-weight:700;")
+        lay.addWidget(title)
+
+        self.tabs = QTabWidget()
+        self.tabs.setStyleSheet(
+            f"QTabWidget::pane{{border:1px solid #22314C; border-radius:8px; background:{PANEL};}}"
+            f"QTabBar::tab{{background:{PANEL2}; color:{MUTED}; padding:7px 14px;"
+            f"border-top-left-radius:7px; border-top-right-radius:7px; margin-right:2px;}}"
+            f"QTabBar::tab:selected{{background:{ACCENT_DIM}; color:#FFFFFF;}}"
+        )
+        lay.addWidget(self.tabs, 1)
+
+        self.tabs.addTab(self._page_mode(), "对话模式")
+        self.tabs.addTab(self._page_models(), "模型与 API")
+        self.tabs.addTab(self._page_features(), "功能开关")
+        self.tabs.addTab(self._page_persona(), "人设卡片")
+        self.tabs.addTab(self._page_runtime(), "运行环境")
+
+        btns = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
+        btns.button(QDialogButtonBox.Save).setText("保存并应用")
+        btns.button(QDialogButtonBox.Cancel).setText("取消")
+        btns.button(QDialogButtonBox.Save).setObjectName("primary")
+        btns.accepted.connect(self._on_save)
+        btns.rejected.connect(self.reject)
+        lay.addWidget(btns)
+
+    # ------------------------------------------------------------ 小工具
+    @staticmethod
+    def _scroll_page() -> tuple:
+        page = QWidget()
+        outer = QVBoxLayout(page)
+        outer.setContentsMargins(16, 14, 16, 14)
+        outer.setSpacing(10)
+        return page, outer
+
+    @staticmethod
+    def _section(parent_lay: QVBoxLayout, text: str) -> QVBoxLayout:
+        head = QLabel(text)
+        head.setStyleSheet(f"color:{ACCENT}; font-size:13px; font-weight:700; padding-top:2px;")
+        parent_lay.addWidget(head)
+        box = QVBoxLayout()
+        box.setContentsMargins(6, 0, 0, 0)
+        box.setSpacing(6)
+        parent_lay.addLayout(box)
+        return box
+
+    @staticmethod
+    def _hint(parent_lay: VBoxLayout, text: str) -> None:
+        lb = QLabel(text)
+        lb.setWordWrap(True)
+        lb.setStyleSheet(f"color:{MUTED}; font-size:11px;")
+        parent_lay.addWidget(lb)
+
+    # ------------------------------------------------------------ 1. 对话模式
+    def _page_mode(self) -> QWidget:
+        page, outer = self._scroll_page()
+
+        box = self._section(outer, "Agent 功能")
+        self.chk_agent = QCheckBox("启用 Agent 工作模式（会自己调工具：读写文件、跑脚本、联网查）")
+        self.chk_agent.setChecked(str(self.cfg.get("mode", "agent")) != "chat")
+        box.addWidget(self.chk_agent)
+        self._hint(
+            box,
+            "关掉 = 普通对话模式：只聊天，不碰你的文件、不执行工具，回复更快更省钱。\n"
+            "开着 = 工作模式：像豆包办公那样先列步骤再动手，聊天流里会显示每一步做了什么。",
+        )
+
+        box2 = self._section(outer, "界面与流式输出")
+        ui = self.cfg.get("ui") or {}
+        self.chk_steps = QCheckBox("显示执行步骤（→ 调用 xx / ✓ 结果）")
+        self.chk_steps.setChecked(bool(ui.get("steps", True)))
+        self.chk_cards = QCheckBox("显示工具卡片（参数 + 返回值，可展开）")
+        self.chk_cards.setChecked(bool(ui.get("tool_cards", True)))
+        self.chk_typing = QCheckBox("逐字吐字（模型一次给一大段，也一个字一个字冒出来）")
+        self.chk_typing.setChecked(bool(ui.get("typing", True)))
+        self.chk_stats = QCheckBox("显示速度统计（多少字 / 每秒多少字）")
+        self.chk_stats.setChecked(bool(ui.get("stats", True)))
+        self.chk_extra = QCheckBox("最终答复再走一遍真流式（更顺滑，但多一次 API 调用）")
+        self.chk_extra.setChecked(bool(ui.get("extra_stream", False)))
+        for w in (self.chk_steps, self.chk_cards, self.chk_typing, self.chk_stats, self.chk_extra):
+            box2.addWidget(w)
+
+        speed_row = QHBoxLayout()
+        speed_row.addWidget(QLabel("吐字速度"))
+        self.spin_speed = QSpinBox()
+        self.spin_speed.setRange(1, 12)
+        self.spin_speed.setValue(int(ui.get("type_speed", 2)))
+        self.spin_speed.setSuffix("  字 / 16ms")
+        speed_row.addWidget(self.spin_speed)
+        speed_row.addStretch(1)
+        box2.addLayout(speed_row)
+        self._hint(box2, "默认 2 ≈ 每秒 120 字；积压多时程序会自动加速，不会让你干等。")
+
+        box3 = self._section(outer, "会话与启动")
+        self.chk_session = QCheckBox("退出时保存对话，下次启动自动恢复")
+        self.chk_session.setChecked(bool(self.cfg.get("remember_session", True)))
+        self.chk_splash = QCheckBox("启动时播放深寻徽标动画")
+        self.chk_splash.setChecked(bool(self.cfg.get("show_splash", True)))
+        box3.addWidget(self.chk_session)
+        box3.addWidget(self.chk_splash)
+
+        form = QFormLayout()
+        form.setSpacing(8)
+        self.spin_steps = QSpinBox()
+        self.spin_steps.setRange(1, 40)
+        self.spin_steps.setValue(int(self.cfg.get("max_steps", 8)))
+        self.spin_steps.setSuffix(" 步")
+        self.spin_temp = QSpinBox()
+        self.spin_temp.setRange(0, 20)
+        self.spin_temp.setSingleStep(1)
+        self.spin_temp.setValue(int(round(float(self.cfg.get("temperature", 0.7)) * 10)))
+        self.spin_temp.setSuffix("  ×0.1")
+        self.spin_maxtok = QSpinBox()
+        self.spin_maxtok.setRange(256, 32768)
+        self.spin_maxtok.setSingleStep(256)
+        self.spin_maxtok.setValue(int(self.cfg.get("max_tokens", 2048)))
+
+        ws_row = QWidget()
+        wl = QHBoxLayout(ws_row)
+        wl.setContentsMargins(0, 0, 0, 0)
+        self.ed_ws = QLineEdit(self.cfg.get("workspace", ""))
+        browse = QPushButton("浏览")
+        browse.clicked.connect(self._pick_workspace)
+        wl.addWidget(self.ed_ws, 1)
+        wl.addWidget(browse)
+
+        form.addRow("Agent 最多几步", self.spin_steps)
+        form.addRow("温度", self.spin_temp)
+        form.addRow("单次最大字数", self.spin_maxtok)
+        form.addRow("工作目录", ws_row)
+        box3.addLayout(form)
+
+        outer.addStretch(1)
+        return page
+
+    def _pick_workspace(self) -> None:
+        p = QFileDialog.getExistingDirectory(self, "选择 Agent 的工作目录", self.ed_ws.text() or "")
+        if p:
+            self.ed_ws.setText(p)
+
+    # ------------------------------------------------------------ 2. 模型与 API
+    def _page_models(self) -> QWidget:
+        page, outer = self._scroll_page()
+
+        box = self._section(outer, "后端")
+        self.cmb_backend = QComboBox()
+        self.cmb_backend.addItems(["本地 GGUF（llama-server，离线）", "云端 API（OpenAI 兼容）"])
+        self.cmb_backend.setCurrentIndex(1 if self.cfg.get("backend") == "cloud" else 0)
+        box.addWidget(self.cmb_backend)
+
+        # ---- 本地 ----
+        box_local = self._section(outer, "本地 GGUF")
+        form_l = QFormLayout()
+        form_l.setSpacing(8)
+        model_row = QWidget()
+        ml = QHBoxLayout(model_row)
+        ml.setContentsMargins(0, 0, 0, 0)
+        self.ed_model = QLineEdit(self.cfg.get("model_path", ""))
+        self.ed_model.setPlaceholderText(r"E:\模型\xxx-Q4_K_M.gguf")
+        btn_pick = QPushButton("选择")
+        btn_pick.clicked.connect(self._pick_model)
+        ml.addWidget(self.ed_model, 1)
+        ml.addWidget(btn_pick)
+
+        self.spin_ctx = QSpinBox()
+        self.spin_ctx.setRange(512, 131072)
+        self.spin_ctx.setSingleStep(512)
+        self.spin_ctx.setValue(int(self.cfg.get("context_size", 4096)))
+
+        self.spin_threads = QSpinBox()
+        self.spin_threads.setRange(1, 64)
+        self.spin_threads.setValue(int(self.cfg.get("threads", 6)))
+
+        self.spin_ngl = QSpinBox()
+        self.spin_ngl.setRange(0, 999)
+        self.spin_ngl.setValue(int(self.cfg.get("gpu_layers", 0)))
+
+        self.spin_port = QSpinBox()
+        self.spin_port.setRange(1024, 65535)
+        self.spin_port.setValue(int(self.cfg.get("port", 18080)))
+
+        exe_row = QWidget()
+        el = QHBoxLayout(exe_row)
+        el.setContentsMargins(0, 0, 0, 0)
+        self.ed_llama = QLineEdit(self.cfg.get("llama_server_path", ""))
+        self.ed_llama.setPlaceholderText(r"留空自动找 Ollama必要启动库\llama-server.exe")
+        btn_exe = QPushButton("浏览")
+        btn_exe.clicked.connect(self._pick_llama)
+        el.addWidget(self.ed_llama, 1)
+        el.addWidget(btn_exe)
+
+        form_l.addRow("模型文件", model_row)
+        form_l.addRow("上下文", self.spin_ctx)
+        form_l.addRow("CPU 线程", self.spin_threads)
+        form_l.addRow("GPU 层数", self.spin_ngl)
+        form_l.addRow("端口", self.spin_port)
+        form_l.addRow("llama-server", exe_row)
+        box_local.addLayout(form_l)
+        self._hint(box_local, "16G 内存建议上下文 4096；GPU 层数 0 = 纯 CPU（核显也先 0）。")
+
+        # ---- 云端 ----
+        box_cloud = self._section(outer, "云端 API（OpenAI 兼容：OpenRouter / DeepSeek / 自建都行）")
+        form_c = QFormLayout()
+        form_c.setSpacing(8)
+        c = self.cfg.get("cloud") or {}
+        self.ed_base = QLineEdit(c.get("base_url", ""))
+        self.ed_base.setPlaceholderText("https://openrouter.ai/api/v1")
+        self.ed_key = QLineEdit(c.get("api_key", ""))
+        self.ed_key.setEchoMode(QLineEdit.Password)
+        self.ed_key.setPlaceholderText("sk-...")
+
+        self.cmb_model = QComboBox()
+        self.cmb_model.setEditable(True)
+        if c.get("model"):
+            self.cmb_model.addItem(c.get("model"))
+        btn_fetch_text = QPushButton("拉取")
+        btn_fetch_text.clicked.connect(lambda: self._fetch_models("text", self.cmb_model))
+
+        self.cmb_image = QComboBox()
+        self.cmb_image.setEditable(True)
+        if c.get("image_model"):
+            self.cmb_image.addItem(c.get("image_model"))
+        self.cmb_image.lineEdit().setPlaceholderText("gpt-image-1 / flux / seedream …")
+        btn_fetch_img = QPushButton("拉取")
+        btn_fetch_img.clicked.connect(lambda: self._fetch_models("image", self.cmb_image))
+
+        self.cmb_asr = QComboBox()
+        self.cmb_asr.setEditable(True)
+        if c.get("asr_model"):
+            self.cmb_asr.addItem(c.get("asr_model"))
+        self.cmb_asr.lineEdit().setPlaceholderText("whisper-1 / whisper-large-v3 …")
+        btn_fetch_asr = QPushButton("拉取")
+        btn_fetch_asr.clicked.connect(lambda: self._fetch_models("audio", self.cmb_asr))
+
+        def combo_row(combo: QWidget, btn: QPushButton) -> QWidget:
+            w = QWidget()
+            rl = QHBoxLayout(w)
+            rl.setContentsMargins(0, 0, 0, 0)
+            rl.addWidget(combo, 1)
+            rl.addWidget(btn)
+            return w
+
+        self.chk_free = QCheckBox("拉取时只看免费模型")
+        self.chk_free.setChecked(bool(c.get("free_only", True)))
+        self.lbl_api_status = QLabel("点「拉取」会从 Base URL 的 /v1/models 读列表；服务端不给价格就列全部。")
+        self.lbl_api_status.setWordWrap(True)
+        self.lbl_api_status.setStyleSheet(f"color:{MUTED}; font-size:11px;")
+
+        form_c.addRow("Base URL", self.ed_base)
+        form_c.addRow("API Key", self.ed_key)
+        form_c.addRow("文本模型", combo_row(self.cmb_model, btn_fetch_text))
+        form_c.addRow("图像模型", combo_row(self.cmb_image, btn_fetch_img))
+        form_c.addRow("语音模型", combo_row(self.cmb_asr, btn_fetch_asr))
+        box_cloud.addLayout(form_c)
+        box_cloud.addWidget(self.chk_free)
+        box_cloud.addWidget(self.lbl_api_status)
+
+        outer.addStretch(1)
+        return page
+
+    def _pick_model(self) -> None:
+        p, _ = QFileDialog.getOpenFileName(self, "选择本地 GGUF 模型", "", "GGUF 模型 (*.gguf);;所有文件 (*.*)")
+        if p:
+            self.ed_model.setText(p)
+
+    def _pick_llama(self) -> None:
+        p, _ = QFileDialog.getOpenFileName(self, "选择 llama-server.exe", "", "可执行文件 (*.exe);;所有文件 (*.*)")
+        if p:
+            self.ed_llama.setText(p)
+
+    def _fetch_models(self, kind: str, combo: QComboBox) -> None:
+        base = self.ed_base.text().strip()
+        if not base:
+            self.lbl_api_status.setText("先把 Base URL 填上。")
+            return
+        self.lbl_api_status.setText("拉取中…")
+        QApplication.processEvents()
+        try:
+            models = list_remote_models(base, self.ed_key.text().strip())
+        except Exception as e:
+            self.lbl_api_status.setText(f"拉取失败：{e}")
+            return
+        self._model_cache = models
+        self._fill(combo, kind)
+        self.lbl_api_status.setText(f"服务端共返回 {len(models)} 个模型，已按类别填好。")
+
+    def _fill(self, combo: QComboBox, kind: str) -> None:
+        if not self._model_cache:
+            return
+        shown = filter_models(self._model_cache, kind, self.chk_free.isChecked())
+        keep = combo.currentText().strip()
+        combo.blockSignals(True)
+        combo.clear()
+        combo.addItems([m["id"] for m in shown])
+        if keep and any(m["id"] == keep for m in shown):
+            combo.setCurrentText(keep)
+        combo.blockSignals(False)
+
+    # ------------------------------------------------------------ 3. 功能开关
+    def _page_features(self) -> QWidget:
+        page, outer = self._scroll_page()
+        f = self.cfg.get("features") or {}
+        box = self._section(outer, "功能开关（关掉就真的不启用，省 token 也省心）")
+        self.chk_mem = QCheckBox("长期记忆：让它把你的偏好、项目、结论记进 记忆.txt / MEMORY.md")
+        self.chk_mem.setChecked(bool(f.get("memory", True)))
+        self.chk_proj = QCheckBox("项目栏：左侧「一个项目 = 一个工作目录」，可导入 ZIP / DeepSeek 对话包")
+        self.chk_proj.setChecked(bool(f.get("projects", True)))
+        self.chk_shot = QCheckBox("截图提问（按 ＋ 号里的截图，隐藏窗口后截全屏）")
+        self.chk_shot.setChecked(bool(f.get("screenshot", True)))
+        self.chk_voice = QCheckBox("语音：麦克风录音转文字 / 上传音频转写")
+        self.chk_voice.setChecked(bool(f.get("voice", True)))
+        for w in (self.chk_mem, self.chk_proj, self.chk_shot, self.chk_voice):
+            box.addWidget(w)
+
+        box2 = self._section(outer, "数据在哪")
+        self._hint(
+            box2,
+            f"配置：{cfgmod.data_dir()}\n"
+            f"记忆：{'聊天记录及记忆\\user\\记忆.txt' if cfgmod.shenxun_root() else '程序目录\\memory'}\n"
+            f"人设卡片：{personamod.persona_path()}\n"
+            "都是纯文本 / JSON，随时可以手改或备份。",
+        )
+        row = QHBoxLayout()
+        b_mem = QPushButton("打开记忆目录")
+        b_mem.clicked.connect(self._open_memory_dir)
+        b_data = QPushButton("打开配置目录")
+        b_data.clicked.connect(lambda: self._open_dir(cfgmod.data_dir()))
+        row.addWidget(b_mem)
+        row.addWidget(b_data)
+        row.addStretch(1)
+        box2.addLayout(row)
+
+        outer.addStretch(1)
+        return page
+
+    @staticmethod
+    def _open_dir(path) -> None:
+        try:
+            os.startfile(str(path))
+        except Exception as e:
+            QMessageBox.warning(None, "打不开", str(e))
+
+    def _open_memory_dir(self) -> None:
+        try:
+            from . import memory as mem
+            self._open_dir(mem.memory_dir())
+        except Exception as e:
+            QMessageBox.warning(self, "打不开", str(e))
+
+    # ------------------------------------------------------------ 4. 人设卡片
+    def _page_persona(self) -> QWidget:
+        page, outer = self._scroll_page()
+
+        box = self._section(outer, "开关与称呼")
+        self.chk_persona = QCheckBox("启用人设（关闭 = 中性桌面助手，不扮演任何角色）")
+        self.chk_persona.setChecked(bool(self.cfg.get("use_persona", False)))
+        box.addWidget(self.chk_persona)
+
+        form = QFormLayout()
+        form.setSpacing(8)
+        self.ed_name = QLineEdit(self._persona.get("name", "深寻"))
+        self.ed_user = QLineEdit(self._persona.get("user_name", "遐蝶"))
+        self.ed_avatar = QLineEdit(self._persona.get("avatar", "深"))
+        self.ed_avatar.setMaxLength(1)
+        form.addRow("角色名", self.ed_name)
+        form.addRow("称呼你为", self.ed_user)
+        form.addRow("头像字（1 个字）", self.ed_avatar)
+        box.addLayout(form)
+        self._hint(box, "改了角色名 / 称呼，内置人设卡里的名字会自动替换，不会叫错人。")
+
+        box2 = self._section(outer, "人设正文（可直接编辑）")
+        self.txt_card = QPlainTextEdit()
+        self.txt_card.setPlainText(self._persona.get("card") or personamod.default_card())
+        self.txt_card.setStyleSheet(
+            "background:#0D1626; border:1px solid #22314C; border-radius:8px;"
+            "padding:8px; font-size:12px;"
+        )
+        self.txt_card.setMinimumHeight(240)
+        box2.addWidget(self.txt_card)
+
+        row = QHBoxLayout()
+        btn_default = QPushButton("载入内置默认卡")
+        btn_default.clicked.connect(lambda: self.txt_card.setPlainText(personamod.default_card()))
+        btn_import = QPushButton("从 txt 导入")
+        btn_import.clicked.connect(self._import_card)
+        btn_export = QPushButton("导出 txt")
+        btn_export.clicked.connect(self._export_card)
+        btn_preview = QPushButton("预览系统提示词")
+        btn_preview.clicked.connect(self._preview_prompt)
+        for b in (btn_default, btn_import, btn_export, btn_preview):
+            row.addWidget(b)
+        row.addStretch(1)
+        box2.addLayout(row)
+        self._hint(box2, "卡片存在 设置里，保存后下一条消息生效；想换角色就整篇替换，不用改代码。")
+
+        outer.addStretch(1)
+        return page
+
+    def _import_card(self) -> None:
+        p, _ = QFileDialog.getOpenFileName(self, "导入人设卡", "", "文本 (*.txt *.md);;所有文件 (*.*)")
+        if not p:
+            return
+        try:
+            self.txt_card.setPlainText(Path(p).read_text(encoding="utf-8"))
+        except Exception as e:
+            QMessageBox.warning(self, "导入失败", str(e))
+
+    def _export_card(self) -> None:
+        p, _ = QFileDialog.getSaveFileName(self, "导出人设卡", "人设卡片.txt", "文本 (*.txt)")
+        if not p:
+            return
+        try:
+            Path(p).write_text(self.txt_card.toPlainText(), encoding="utf-8")
+            QMessageBox.information(self, "已导出", p)
+        except Exception as e:
+            QMessageBox.warning(self, "导出失败", str(e))
+
+    def _preview_prompt(self) -> None:
+        try:
+            personamod.save_persona({
+                "name": self.ed_name.text().strip(),
+                "user_name": self.ed_user.text().strip(),
+                "avatar": self.ed_avatar.text().strip()[:1] or "深",
+                "card": self.txt_card.toPlainText().strip(),
+            })
+            text = personamod.build_system_prompt(self.ed_ws.text().strip() or str(Path.home()), True)
+        except Exception as e:
+            text = f"生成失败：{e}"
+        dlg = QDialog(self)
+        dlg.setWindowTitle("系统提示词预览")
+        dlg.resize(720, 560)
+        v = QVBoxLayout(dlg)
+        view = QPlainTextEdit()
+        view.setReadOnly(True)
+        view.setPlainText(text)
+        view.setStyleSheet("background:#0D1626; font-size:12px; padding:8px;")
+        v.addWidget(view, 1)
+        close = QDialogButtonBox(QDialogButtonBox.Close)
+        close.button(QDialogButtonBox.Close).setText("关闭")
+        close.rejected.connect(dlg.reject)
+        v.addWidget(close)
+        dlg.exec()
+
+    # ------------------------------------------------------------ 5. 运行环境
+    def _page_runtime(self) -> QWidget:
+        page, outer = self._scroll_page()
+        py = cfgmod.runtime_python()
+        head = QLabel(f"内置 Python：{py or '未找到 内置Python文件\\\\python.exe'}")
+        head.setWordWrap(True)
+        head.setStyleSheet(f"color:{TEXT}; font-size:12px;")
+        outer.addWidget(head)
+        self._hint(outer, "Agent 跑脚本时优先用这个自带解释器，不依赖系统 Python。绿字=已装，红字=缺。")
+
+        self.lbl_libs = QLabel("检查中…")
+        self.lbl_libs.setWordWrap(True)
+        self.lbl_libs.setStyleSheet(f"color:{MUTED}; font-size:11.5px;")
+        outer.addWidget(self.lbl_libs)
+
+        self.log_runtime = QPlainTextEdit()
+        self.log_runtime.setReadOnly(True)
+        self.log_runtime.setStyleSheet(
+            "background:#0D1626; color:#E8EEFC; font-family:Consolas,'Cascadia Mono',monospace;"
+            "font-size:11px; border-radius:6px; padding:8px;"
+        )
+        self.log_runtime.setMinimumHeight(200)
+        outer.addWidget(self.log_runtime, 1)
+
+        row = QHBoxLayout()
+        self.btn_check = QPushButton("检查运行库")
+        self.btn_check.clicked.connect(self._check_libs)
+        self.btn_fix = QPushButton("一键补全")
+        self.btn_fix.clicked.connect(lambda: self._install(list(LIB_IMPORT.keys())))
+        self.chk_mirror = QCheckBox("用清华镜像")
+        self.chk_mirror.setChecked(True)
+        self.ed_extra = QLineEdit()
+        self.ed_extra.setPlaceholderText("额外要装的包，空格分隔，如 sympy seaborn")
+        self.btn_extra = QPushButton("安装")
+        self.btn_extra.clicked.connect(
+            lambda: self._install([x for x in self.ed_extra.text().replace("，", " ").split() if x])
+        )
+        for w in (self.btn_check, self.btn_fix, self.chk_mirror, self.ed_extra, self.btn_extra):
+            row.addWidget(w)
+        outer.addLayout(row)
+
+        self._runtime_lines: List[str] = []
+        self._runtime_timer = None
+        self._start_runtime_pump()
+        if py:
+            self.log_runtime.appendPlainText(f"运行时：{py}")
+        self._check_libs()
+        return page
+
+    def _start_runtime_pump(self) -> None:
+        from PySide6.QtCore import QTimer
+
+        self._runtime_timer = QTimer(self)
+        self._runtime_timer.setInterval(150)
+
+        def pump() -> None:
+            while self._runtime_lines:
+                self.log_runtime.appendPlainText(self._runtime_lines.pop(0))
+
+        self._runtime_timer.timeout.connect(pump)
+        self._runtime_timer.start()
+
+    def _check_libs(self) -> None:
+        py = cfgmod.runtime_python()
+        if not py:
+            self.lbl_libs.setText(f"<span style='color:{RED}'>没找到内置运行时，跑脚本会退回系统 Python。</span>")
+            self.lbl_libs.setTextFormat(Qt.RichText)
+            return
+        self.lbl_libs.setText("检查中…")
+        self._check_result: Optional[str] = None
+        mods = list(LIB_IMPORT.values())
+        code = (
+            "import importlib\n"
+            f"mods = {mods!r}\n"
+            "bad = []\n"
+            "for m in mods:\n"
+            "    try:\n"
+            "        importlib.import_module(m)\n"
+            "    except Exception:\n"
+            "        bad.append(m)\n"
+            "print('OK' if not bad else 'MISSING:' + ','.join(bad))\n"
+        )
+
+        def worker() -> None:
+            try:
+                out = subprocess.run(
+                    [py, "-c", code], capture_output=True, text=True,
+                    encoding="utf-8", errors="replace", timeout=120,
+                    creationflags=CREATE_NO_WINDOW,
+                ).stdout.strip()
+            except Exception as e:
+                out = f"ERR:{e}"
+            self._check_result = out
+
+        threading.Thread(target=worker, daemon=True).start()
+        from PySide6.QtCore import QTimer
+        QTimer.singleShot(300, self._apply_check_result)
+
+    def _apply_check_result(self) -> None:
+        res = getattr(self, "_check_result", None)
+        if res is None:
+            from PySide6.QtCore import QTimer
+            QTimer.singleShot(300, self._apply_check_result)
+            return
+        if res.startswith("MISSING:"):
+            missing = res.split(":", 1)[1].split(",")
+            parts = []
+            for pkg, mod in LIB_IMPORT.items():
+                color = GREEN if mod not in missing else RED
+                parts.append(f"<span style='color:{color}'>{pkg}</span>")
+            self.lbl_libs.setText("已装：" + "  ".join(parts))
+        elif res == "OK":
+            self.lbl_libs.setText(f"<span style='color:{GREEN}'>11 个常用库全部可用。</span>")
+        elif res.startswith("ERR:"):
+            self.lbl_libs.setText(f"检查出错：{res[4:]}")
+        else:
+            self.lbl_libs.setText(res or "没有输出")
+        self.lbl_libs.setTextFormat(Qt.RichText)
+
+    def _install(self, pkgs: List[str]) -> None:
+        py = cfgmod.runtime_python()
+        if not py or not pkgs:
+            self.lbl_libs.setText("没有内置 Python 或没填包名。")
+            return
+        cmd = [py, "-m", "pip", "install", "--upgrade", "--disable-pip-version-check",
+               "--no-warn-script-location"] + pkgs
+        if self.chk_mirror.isChecked():
+            cmd += ["-i", "https://pypi.tuna.tsinghua.edu.cn/simple"]
+        self.log_runtime.appendPlainText("$ pip install " + " ".join(pkgs))
+
+        def worker() -> None:
+            try:
+                proc = subprocess.Popen(
+                    cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                    text=True, encoding="utf-8", errors="replace",
+                    creationflags=CREATE_NO_WINDOW,
+                )
+                for line in proc.stdout:
+                    self._runtime_lines.append(line.rstrip())
+                proc.wait()
+                self._runtime_lines.append(f"—— 安装结束，退出码 {proc.returncode}")
+            except Exception as e:
+                self._runtime_lines.append(f"安装失败：{e}")
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    # ------------------------------------------------------------ 保存
+    def _on_save(self) -> None:
+        ui = dict(self.cfg.get("ui") or {})
+        ui.update({
+            "steps": self.chk_steps.isChecked(),
+            "tool_cards": self.chk_cards.isChecked(),
+            "typing": self.chk_typing.isChecked(),
+            "type_speed": self.spin_speed.value(),
+            "stats": self.chk_stats.isChecked(),
+            "extra_stream": self.chk_extra.isChecked(),
+        })
+        features = dict(self.cfg.get("features") or {})
+        features.update({
+            "memory": self.chk_mem.isChecked(),
+            "projects": self.chk_proj.isChecked(),
+            "screenshot": self.chk_shot.isChecked(),
+            "voice": self.chk_voice.isChecked(),
+        })
+        cloud = dict(self.cfg.get("cloud") or {})
+        cloud.update({
+            "base_url": self.ed_base.text().strip(),
+            "api_key": self.ed_key.text().strip(),
+            "model": self.cmb_model.currentText().strip(),
+            "image_model": self.cmb_image.currentText().strip(),
+            "asr_model": self.cmb_asr.currentText().strip(),
+            "free_only": self.chk_free.isChecked(),
+        })
+        self.cfg.update({
+            "mode": "agent" if self.chk_agent.isChecked() else "chat",
+            "ui": ui,
+            "features": features,
+            "cloud": cloud,
+            "backend": "cloud" if self.cmb_backend.currentIndex() == 1 else "local",
+            "model_path": self.ed_model.text().strip(),
+            "context_size": self.spin_ctx.value(),
+            "threads": self.spin_threads.value(),
+            "gpu_layers": self.spin_ngl.value(),
+            "port": self.spin_port.value(),
+            "llama_server_path": self.ed_llama.text().strip(),
+            "max_steps": self.spin_steps.value(),
+            "temperature": round(self.spin_temp.value() / 10, 2),
+            "max_tokens": self.spin_maxtok.value(),
+            "remember_session": self.chk_session.isChecked(),
+            "show_splash": self.chk_splash.isChecked(),
+            "use_persona": self.chk_persona.isChecked(),
+            "workspace": self.ed_ws.text().strip() or str(Path.home()),
+            "persona": {
+                "name": self.ed_name.text().strip() or "深寻",
+                "user_name": self.ed_user.text().strip() or "遐蝶",
+                "avatar": self.ed_avatar.text().strip()[:1] or "深",
+                "card": self.txt_card.toPlainText().strip(),
+            },
+        })
+        personamod.save_persona(self.cfg["persona"])
+        cfgmod.save_config(self.cfg)
+        self.accept()

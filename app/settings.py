@@ -22,8 +22,8 @@ from PySide6.QtCore import Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout,
-    QHBoxLayout, QLabel, QLineEdit, QListWidget, QMessageBox, QPlainTextEdit,
-    QPushButton, QSpinBox, QTabWidget, QVBoxLayout, QWidget,
+    QFrame, QHBoxLayout, QLabel, QLineEdit, QListWidget, QMessageBox, QPlainTextEdit,
+    QPushButton, QScrollArea, QSpinBox, QTabWidget, QVBoxLayout, QWidget,
 )
 
 from . import config as cfgmod
@@ -69,8 +69,16 @@ class SettingsDialog(QDialog):
     def __init__(self, cfg: Dict[str, Any], parent=None) -> None:
         super().__init__(parent)
         self.setWindowTitle("设置 · ShenXun Agent")
-        self.resize(880, 660)
-        self.setMinimumSize(760, 560)
+        # 按屏幕可用区域收一下：小屏 / 200% 缩放时也不会把「保存并应用」顶到屏幕外
+        scr = QApplication.primaryScreen().availableGeometry() if QApplication.primaryScreen() else None
+        w, h = 980, 760
+        if scr is not None:
+            w = min(w, max(760, scr.width() - 60))
+            h = min(h, max(540, scr.height() - 90))
+        self.resize(w, h)
+        self.setMinimumSize(min(820, w), min(560, h))
+        self.setSizeGripEnabled(True)
+        self.setWindowFlags(self.windowFlags() | Qt.WindowMaximizeButtonHint)
         self.cfg = deepcopy(cfg)
         self._persona = personamod.load_persona()
         self._model_cache: List[Dict[str, Any]] = []
@@ -109,11 +117,28 @@ class SettingsDialog(QDialog):
     # ------------------------------------------------------------ 小工具
     @staticmethod
     def _scroll_page() -> tuple:
-        page = QWidget()
-        outer = QVBoxLayout(page)
+        """每页都套一层滚动区：内容再长也不会把底部的「保存并应用」顶出屏幕。"""
+        inner = QWidget()
+        inner.setAutoFillBackground(False)
+        outer = QVBoxLayout(inner)
         outer.setContentsMargins(16, 14, 16, 14)
         outer.setSpacing(10)
-        return page, outer
+
+        area = QScrollArea()
+        area.setWidgetResizable(True)
+        area.setWidget(inner)
+        area.setFrameShape(QFrame.NoFrame)
+        area.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        area.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        area.setStyleSheet(
+            "QScrollArea{background:transparent; border:none;}"
+            "QScrollArea > QWidget > QWidget{background:transparent;}"
+            f"QScrollBar:vertical{{background:{PANEL}; width:9px; margin:0;}}"
+            f"QScrollBar::handle:vertical{{background:{ACCENT_DIM}; border-radius:4px; min-height:28px;}}"
+            "QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical{height:0;}"
+            "QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical{background:transparent;}"
+        )
+        return area, outer
 
     @staticmethod
     def _section(parent_lay: QVBoxLayout, text: str) -> QVBoxLayout:

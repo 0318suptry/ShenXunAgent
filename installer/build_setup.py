@@ -11,7 +11,7 @@ ROOT = HERE.parent
 REL = ROOT / "release"
 CSC = r"C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
 ICON = ROOT / "assets" / "icon.ico"
-VERSION = "1.0.2"
+VERSION = "1.0.3"
 
 
 def run(cmd):
@@ -64,5 +64,6 @@ def main():
 
 if __name__ == "__main__":
     sys.exit(main())
+
 
 

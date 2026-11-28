@@ -18,15 +18,16 @@ from copy import deepcopy
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout,
-    QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPlainTextEdit,
+    QHBoxLayout, QLabel, QLineEdit, QListWidget, QMessageBox, QPlainTextEdit,
     QPushButton, QSpinBox, QTabWidget, QVBoxLayout, QWidget,
 )
 
 from . import config as cfgmod
+from . import localscan
 from . import persona as personamod
 from .llm import filter_models, list_remote_models
 
@@ -40,6 +41,19 @@ GREEN = "#3ED598"
 RED = "#FF6B7A"
 
 CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
+
+
+class _ScanThread(QThread):
+    """后台扫本机模型服务，别把设置窗口卡住。"""
+
+    done = Signal(list)
+
+    def run(self) -> None:  # noqa: D401
+        try:
+            found = localscan.scan()
+        except Exception:
+            found = []
+        self.done.emit(found)
 
 LIB_IMPORT = {
     "numpy": "numpy", "pandas": "pandas", "matplotlib": "matplotlib",
@@ -271,6 +285,59 @@ class SettingsDialog(QDialog):
         box_local.addLayout(form_l)
         self._hint(box_local, "16G 内存建议上下文 4096；GPU 层数 0 = 纯 CPU（核显也先 0）。")
 
+        # ---- 扫描本机已跑起来的服务 ----
+        box_scan = self._section(outer, "本地模型已在跑？扫一下就有 URL 和 Key")
+        scan_row = QWidget()
+        sr = QHBoxLayout(scan_row)
+        sr.setContentsMargins(0, 0, 0, 0)
+        self.btn_scan = QPushButton("扫描本机服务")
+        self.btn_scan.clicked.connect(self._scan_local)
+        self.lbl_scan = QLabel("点「扫描本机服务」：会把 11434(Ollama) / 1234(LM Studio) / 8080 / 18080 这些端口探一遍。")
+        self.lbl_scan.setWordWrap(True)
+        self.lbl_scan.setStyleSheet(f"color:{MUTED}; font-size:11px;")
+        sr.addWidget(self.btn_scan)
+        sr.addWidget(self.lbl_scan, 1)
+        box_scan.addWidget(scan_row)
+
+        self.lst_scan = QListWidget()
+        self.lst_scan.setMinimumHeight(84)
+        self.lst_scan.setMaximumHeight(150)
+        self.lst_scan.setStyleSheet(
+            f"QListWidget{{background:{PANEL2}; border:1px solid #24344F; border-radius:8px;"
+            f" color:{TEXT}; font-size:12px;}}"
+        )
+        self.lst_scan.itemDoubleClicked.connect(lambda _i: self._apply_scan())
+        box_scan.addWidget(self.lst_scan)
+
+        scan_btns = QWidget()
+        sb = QHBoxLayout(scan_btns)
+        sb.setContentsMargins(0, 0, 0, 0)
+        self.btn_use = QPushButton("用这个（填进下面 Base URL / Key）")
+        self.btn_use.clicked.connect(self._apply_scan)
+        self.btn_copy = QPushButton("复制 URL + Key + 模型")
+        self.btn_copy.clicked.connect(self._copy_scan)
+        self.btn_copy_fmt = QPushButton("复制格式说明")
+        self.btn_copy_fmt.clicked.connect(
+            lambda: self._clip(localscan.format_card(), "格式说明已复制到剪贴板"))
+        sb.addWidget(self.btn_use)
+        sb.addWidget(self.btn_copy)
+        sb.addWidget(self.btn_copy_fmt)
+        sb.addStretch(1)
+        box_scan.addWidget(scan_btns)
+
+        self.txt_fmt = QPlainTextEdit()
+        self.txt_fmt.setReadOnly(True)
+        self.txt_fmt.setMinimumHeight(150)
+        self.txt_fmt.setPlainText(localscan.format_card())
+        self.txt_fmt.setStyleSheet(
+            f"QPlainTextEdit{{background:{PANEL2}; color:{TEXT}; border:1px solid #24344F;"
+            f" border-radius:8px; font-family:Consolas,monospace; font-size:12px;}}"
+        )
+        box_scan.addWidget(self.txt_fmt)
+        self._hint(box_scan,
+                   "扫描只读本机端口，不发外网请求；扫到服务后再点「用这个」，Base URL / Key / 模型会一起填好，"
+                   "点下面的「拉取」还能校验一次。")
+
         # ---- 云端 ----
         box_cloud = self._section(outer, "云端 API（OpenAI 兼容：OpenRouter / DeepSeek / 自建都行）")
         form_c = QFormLayout()
@@ -328,8 +395,68 @@ class SettingsDialog(QDialog):
         box_cloud.addWidget(self.chk_free)
         box_cloud.addWidget(self.lbl_api_status)
 
+        QTimer.singleShot(150, self._scan_local)  # 打开设置就顺手扫一遍
         outer.addStretch(1)
         return page
+
+    # ------------------------------------------------------------ 扫描本机服务
+    def _clip(self, text: str, tip: str = "已复制到剪贴板") -> None:
+        QApplication.clipboard().setText(text)
+        try:
+            self.lbl_api_status.setText(tip)
+        except Exception:
+            pass
+
+    def _scan_local(self) -> None:
+        self.btn_scan.setEnabled(False)
+        self.lbl_scan.setText("扫描中…（每个端口最多等 2 秒）")
+        self.lst_scan.clear()
+        self._scan_results = []
+        self._scan_thread = _ScanThread(self)
+        self._scan_thread.done.connect(self._on_scan)
+        self._scan_thread.start()
+
+    def _on_scan(self, found: list) -> None:
+        self.btn_scan.setEnabled(True)
+        self._scan_results = found or []
+        if not found:
+            self.lbl_scan.setText("没扫到在跑的服务。确认服务已启动、端口没被防火墙拦；也可以手动填 Base URL。")
+            return
+        for info in found:
+            n = len(info.get("models") or [])
+            key_hint = "需要填真实 Key" if info.get("needs_key") else f"Key: {info.get('suggest_key')}"
+            self.lst_scan.addItem(f"{info['name']} · {info['base_url']} · {n} 个模型 · {key_hint}")
+        self.lbl_scan.setText(f"扫到 {len(found)} 个在跑的服务；双击某一行，或点「用这个」就填进下面。")
+
+    def _current_scan(self) -> Optional[Dict[str, Any]]:
+        row = self.lst_scan.currentRow()
+        results = getattr(self, "_scan_results", []) or []
+        if not results or row < 0 or row >= len(results):
+            return None
+        return results[row]
+
+    def _apply_scan(self) -> None:
+        info = self._current_scan()
+        if not info:
+            self.lbl_api_status.setText("先扫一遍，并在列表里点中一个服务。")
+            return
+        self.cmb_backend.setCurrentIndex(1)  # 走云端 OpenAI 兼容这条路
+        self.ed_base.setText(info["base_url"])
+        self.ed_key.setText(info.get("suggest_key") or "")
+        first = (info.get("models") or [""])[0]
+        if first:
+            self.cmb_model.setEditText(first)
+        self.lbl_api_status.setText(
+            f"已填入 {info['name']}：{info['base_url']}，模型 {first or '（列表为空，手动填）'}")
+        if first:
+            self._fetch_models("text", self.cmb_model)
+
+    def _copy_scan(self) -> None:
+        info = self._current_scan()
+        if not info:
+            self.lbl_api_status.setText("先扫一遍并选中一个服务，再复制。")
+            return
+        self._clip(localscan.copy_block(info), "已复制：URL / Key / 模型，可直接粘到别的客户端")
 
     def _pick_model(self) -> None:
         p, _ = QFileDialog.getOpenFileName(self, "选择本地 GGUF 模型", "", "GGUF 模型 (*.gguf);;所有文件 (*.*)")

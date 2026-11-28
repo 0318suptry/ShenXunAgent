@@ -5,7 +5,37 @@
 
 ---
 
-## 最新一版：深度思考可开关 + 真联网搜索（2026-11-28 第三次更新）
+## 最新一版：本地已跑起来的模型，一键拿到 URL / Key（2026-11-28 第四次更新）
+
+场景：模型已经在自己电脑上跑着（Ollama、LM Studio、llama.cpp、vLLM……），但换到别的客户端
+（DeepSeek Harness、Cherry Studio 之类）要手填地址和 Key，很容易填错格式。
+
+现在「⚙ 设置 → 模型与 API」页顶部多了一块 **「本地模型已在跑？扫一下就有 URL 和 Key」**：
+
+1. 打开设置自动扫一遍（也可以点「扫描本机服务」重扫），只探本机端口，不发外网请求；
+2. 候选端口：`11434`(Ollama) / `1234`(LM Studio) / `8080`(llama.cpp) / `18080`(深寻自己起的) /
+   `8000`(vLLM·SGLang) / `8001`(LocalAI) / `5001`(KoboldCpp) / `7860`(oobabooga) / `9997`(Xinference)；
+3. 每个端口先打 `/v1/models`，401 就标「需要填真实 Key」，拿不到再退回 Ollama 原生 `/api/tags`；
+4. 列表里每行显示 `服务名 · http://127.0.0.1:端口/v1 · N 个模型 · Key: 建议值`；
+   **双击某行**或点「用这个」→ Base URL / Key / 文本模型一起填好，并自动拉一次模型列表校验；
+5. 「复制 URL + Key + 模型」把这三行整理成可直接粘到别的客户端的文本；「复制格式说明」复制下面那段写给人的格式说明：
+
+```
+Base URL : http://127.0.0.1:端口/v1        ← 必须以 /v1 结尾
+API Key  : 多数本地服务不校验，随便填非空（Ollama 填 ollama、LM Studio 填 lm-studio）
+模型 ID  : 用扫描结果里的名字原样填（如 llama3.2:3b）
+```
+
+实测（本机，`app/localscan.py` + `_test_localscan.py`）：
+
+- 起了个假 OpenAI 服务在 `12345` → `probe()` 返回 `http://127.0.0.1:12345/v1`、模型 `['llama3.2:3b', 'qwen2.5-7b-instruct']`；
+- 真机扫描同时命中两个在跑的 llama-server：
+  `http://127.0.0.1:8080/v1` → `E:\模型\qwen2.5-3b-instruct-q4_k_m.gguf`，
+  `http://127.0.0.1:18080/v1` → `E:\模型\DeepSeek-R1-Distill-Qwen-7B-Q4_K_M.gguf`。
+
+---
+
+## 上一版：深度思考可开关 + 真联网搜索（2026-11-28 第三次更新）
 
 这次只加能力，不改原有的用法。两个开关都在「⚙ 设置 → 功能开关」页，改完保存立刻生效。
 

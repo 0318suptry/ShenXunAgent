@@ -51,7 +51,7 @@ DEFAULTS: Dict[str, Any] = {
         "steps": True,          # 聊天流里显示执行步骤（→ 调用 xx / ✓ xx）
         "tool_cards": True,     # 显示工具调用卡片（参数 + 返回值）
         "typing": True,         # 逐字吐字：模型给的整块文字也一个字一个字冒出来
-        "type_speed": 2,        # 每 16ms 吐几个字（2 ≈ 每秒 120 字）
+        "type_speed": 40,       # 每秒吐几个字（40 ≈ 真人打字节奏）
         "stats": True,          # 显示 tok/s 统计
         "chat_width": 0.82,     # 气泡最大宽度占比
     },
@@ -280,6 +280,14 @@ def load_config() -> Dict[str, Any]:
     # 工作目录兜底
     if not cfg.get("workspace"):
         cfg["workspace"] = str(Path.home())
+
+    # 老配置迁移：type_speed 旧单位是「字/16ms」(1~12)，新单位是「字/秒」(5~200)
+    try:
+        ui = cfg.setdefault("ui", {})
+        ts = float(ui.get("type_speed", 40))
+        ui["type_speed"] = int(max(15, min(200, ts * 30))) if ts < 13 else int(max(5, min(200, ts)))
+    except Exception:
+        cfg.setdefault("ui", {})["type_speed"] = 40
     return cfg
 
 

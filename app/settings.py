@@ -151,13 +151,18 @@ class SettingsDialog(QDialog):
         speed_row = QHBoxLayout()
         speed_row.addWidget(QLabel("吐字速度"))
         self.spin_speed = QSpinBox()
-        self.spin_speed.setRange(1, 12)
-        self.spin_speed.setValue(int(ui.get("type_speed", 2)))
-        self.spin_speed.setSuffix("  字 / 16ms")
+        self.spin_speed.setRange(5, 200)
+        self.spin_speed.setSingleStep(5)
+        self.spin_speed.setValue(int(ui.get("type_speed", 40)))
+        self.spin_speed.setSuffix("  字 / 秒")
         speed_row.addWidget(self.spin_speed)
         speed_row.addStretch(1)
         box2.addLayout(speed_row)
-        self._hint(box2, "默认 2 ≈ 每秒 120 字；积压多时程序会自动加速，不会让你干等。")
+        self._hint(
+            box2,
+            "40 字/秒接近真人打字节奏，想更慢就调到 15～20；拦住长回答时程序会自动提速，"
+            "标点处会自然停顿，点一下气泡可直接看全文。",
+        )
 
         box3 = self._section(outer, "会话与启动")
         self.chk_session = QCheckBox("退出时保存对话，下次启动自动恢复")

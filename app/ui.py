@@ -68,7 +68,7 @@ from .persona import build_system_prompt
 from .server import LlamaServer
 
 # 界面偏好（设置面板写这里，所有新气泡都按这个走）
-UI_PREFS = {"typing": True, "speed": 2, "stats": True, "steps": True, "cards": True}
+UI_PREFS = {"typing": True, "speed": 40, "stats": True, "steps": True, "cards": True}
 # 人设显示名（改人设卡后头像/名字跟着变）
 PERSONA_UI = {"name": "深寻", "avatar": "深", "user_name": "遐蝶", "user_avatar": "遐"}
 
@@ -194,7 +194,7 @@ class UserMessage(QWidget):
 class AssistantMessage(QWidget):
     """深寻的消息：靠左、头像 + 可折叠思考块 + 正文（流式写入）。"""
 
-    def __init__(self):
+    def __init__(self, static: bool = False):
         super().__init__()
         lay = QHBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
@@ -260,9 +260,14 @@ class AssistantMessage(QWidget):
         self._pend_reason = ""
         self._pend_body = ""
         self._finishing = False
-        self._speed = max(1, int(UI_PREFS.get("speed", 2)))   # 每 16ms 吐几个字，设置里可调
+        self._finish_total = 0
+        self._type_done = None
+        self._cps = max(2.0, float(UI_PREFS.get("speed", 40)))   # 每秒吐几个字，设置里可调
+        self._acc = 0.0                                          # 攒够一整字才吐，速度再快也不会掉字
+        self._last_tick = 0.0
+        self._pause_until = 0.0                                  # 标点处的自然停顿
         self._show_stats = bool(UI_PREFS.get("stats", True))
-        self._typing = bool(UI_PREFS.get("typing", True))
+        self._typing = bool(UI_PREFS.get("typing", True)) and not static
         self._typer = QTimer(self)
         self._typer.setInterval(16)
         self._typer.timeout.connect(self._type_tick)
@@ -324,22 +329,30 @@ class AssistantMessage(QWidget):
     def type_out(self, text: str, on_done=None) -> None:
         """模型一次性返回整段：覆盖正文，用同一个匀速吐字管线补出来。"""
         self._content = ""
+        self._reasoning = ""
+        self._pend_reason = ""
         self._pend_body = text or ""
-        self._finishing = True
         self._type_done = on_done
+        self._finishing = True
+        self._acc = 0.0
+        self._pause_until = 0.0
         if not self._typing:
-            self.flush()
+            self._content = self._pend_body
+            self._pend_body = ""
+            self._finalize()
             return
+        self.body.setText("")
         self._start_typer()
 
-    # ---- 吐字管线：所有文字先进缓冲区，定时器按速度一段段放出来 ----
+    # ---- 吐字管线：所有文字先进缓冲区，定时器按「字/秒」匀速放出来 ----
     def _start_typer(self) -> None:
         if not self._typer.isActive():
+            self._last_tick = 0.0
             self._typer.start()
 
-    def set_typing(self, enabled: bool, speed: int = 2) -> None:
+    def set_typing(self, enabled: bool, speed: float = 40) -> None:
         """设置里关掉逐字后，直接整块显示，不再有打字延迟。"""
-        self._speed = max(1, int(speed))
+        self._cps = max(2.0, float(speed))
         if not enabled:
             self._typer.stop()
             if self._pend_reason:
@@ -352,40 +365,69 @@ class AssistantMessage(QWidget):
                 self.body.setText(self._content)
 
     def _type_tick(self) -> None:
+        now = time.monotonic()
+        dt = now - self._last_tick if self._last_tick else 0.016
+        self._last_tick = now
+        if now < self._pause_until:      # 标点停顿，读起来有呼吸感
+            return
+        cps = self._cps
+        backlog = len(self._pend_reason) + len(self._pend_body)
+        if backlog > 3000:
+            cps *= 4.0
+        elif backlog > 1200:
+            cps *= 2.5
+        elif backlog > 400:
+            cps *= 1.5
+        # 上游已说完、还剩一坨没吐：按"收尾总量"定速，保证最多 4.5 秒吐完
+        if self._finishing and self._finish_total:
+            cps = max(cps, self._finish_total / 4.5)
+        self._fast = cps > self._cps * 1.6
+        self._acc += cps * min(dt, 0.30)
+        budget = int(self._acc)
+        if budget <= 0:
+            return
         moved = 0
         # 思考区先吐（它一般来得更早），正文紧随其后
-        if self._pend_reason:
-            step = self._take_step(self._pend_reason)
-            self._reasoning += self._pend_reason[:step]
-            self._pend_reason = self._pend_reason[step:]
-            moved += step
+        if self._pend_reason and budget > 0:
+            chunk = self._take_chunk(self._pend_reason, budget, now)
+            self._reasoning += chunk
+            self._pend_reason = self._pend_reason[len(chunk):]
+            moved += len(chunk)
+            budget -= len(chunk)
             shown = self._reasoning
             if len(shown) > 4000:
                 shown = shown[:4000] + "\n…（思考过长，已截断显示）"
             self.think_label.setText(shown)
-        if self._pend_body:
-            step = self._take_step(self._pend_body)
-            self._content += self._pend_body[:step]
-            self._pend_body = self._pend_body[step:]
-            moved += step
+        if self._pend_body and budget > 0:
+            chunk = self._take_chunk(self._pend_body, budget, now)
+            self._content += chunk
+            self._pend_body = self._pend_body[len(chunk):]
+            moved += len(chunk)
             self.body.setText(self._content + "▍")
         if moved:
+            self._acc = max(0.0, self._acc - moved)
             self._on_token(moved)
         if not self._pend_reason and not self._pend_body:
             self._typer.stop()
             if self._finishing:
                 self._finishing = False
-                self.finish()
+                self._finalize()
 
-    def _take_step(self, buf: str) -> int:
-        """这一帧吐几个字：底速可调；积压多就自动加速，别让人干等。"""
-        base = max(1, self._speed)
-        backlog = len(buf)
-        if backlog > 400:
-            return max(base, min(24, backlog // 40))
-        if backlog > 120:
-            return max(base, 6)
-        return min(base, backlog)
+    def _take_chunk(self, buf: str, budget: int, now: float) -> str:
+        """取最多 budget 个字；吃到标点就收口，并记一个停顿。"""
+        i = 0
+        limit = min(budget, len(buf))
+        heavy = 1.0 if getattr(self, "_fast", False) else 2.6
+        while i < limit:
+            ch = buf[i]
+            i += 1
+            if ch in "。！？!?\n":
+                self._pause_until = now + 0.05 * heavy
+                break
+            if ch in "，、；：,;:":
+                self._pause_until = now + 0.025 * heavy
+                break
+        return buf[:i]
 
     def flush(self) -> None:
         """立刻把剩下的全放出来（中断/异常时用，避免有字被憋住）。"""
@@ -397,13 +439,24 @@ class AssistantMessage(QWidget):
         if self._reasoning:
             self.think_label.setText(self._reasoning[:4000])
         self.body.setText(self._content)
-        self.finish()
+        self._finishing = False
+        self._finalize()
 
     def finish(self) -> None:
+        """上游说完了，但缓冲区里可能还有字没吐：交给管线按速度吐完再收尾。"""
         self.streaming = False
-        if self._pend_reason or self._pend_body:
-            self.flush()
+        if self._typing and (self._pend_reason or self._pend_body):
+            self._finishing = True
+            self._finish_total = len(self._pend_reason) + len(self._pend_body)
+            self._start_typer()
             return
+        self._finalize()
+
+    def _finalize(self) -> None:
+        self.streaming = False
+        self._acc = 0.0
+        self._last_tick = 0.0
+        self._pause_until = 0.0
         self.body.setText(self._content)
         if self._t0 is not None and self._tokens and self._show_stats:
             el = max(0.05, time.monotonic() - self._t0)
@@ -416,10 +469,16 @@ class AssistantMessage(QWidget):
                 "💭 思考过程" if self.think_btn.isChecked() else "💭 已思考（点击展开）"
             )
         self.think_box.setVisible(bool(self._reasoning))
-        cb = getattr(self, "_type_done", None)
+        cb = self._type_done
         self._type_done = None
         if cb:
             cb()
+
+    def mousePressEvent(self, event) -> None:
+        """正在吐字时点一下气泡＝直接看全文，不用干等。"""
+        if self._typer.isActive():
+            self.flush()
+        super().mousePressEvent(event)
 
     def set_error(self, text: str) -> None:
         self._content = text
@@ -573,7 +632,7 @@ class ChatView(QScrollArea):
         return w
 
     def add_assistant_static(self, text: str) -> AssistantMessage:
-        w = AssistantMessage()
+        w = AssistantMessage(static=True)
         w.add_content(text)
         w.finish()
         self._insert(w)
@@ -1024,7 +1083,7 @@ class App(QMainWindow):
             if m.get("role") == "user":
                 self.chat.add_user(m.get("content", ""))
             else:
-                w = AssistantMessage()
+                w = AssistantMessage(static=True)
                 if m.get("thinking"):
                     w.add_reasoning(m["thinking"])
                 w.add_content(m.get("content", ""))
@@ -1565,7 +1624,7 @@ class App(QMainWindow):
                 if self.current.is_empty():
                     self.chat.remove(self.current)
                 else:
-                    self.current.finish()
+                    self.current.flush()
                 self.current = None
             self.chat.add_error(text)
             self._set_chip("出错", RED)
@@ -1833,7 +1892,7 @@ class App(QMainWindow):
         ui = self.cfg.get("ui") or {}
         UI_PREFS.update({
             "typing": bool(ui.get("typing", True)),
-            "speed": int(ui.get("type_speed", 2)),
+            "speed": float(ui.get("type_speed", 40)),
             "stats": bool(ui.get("stats", True)),
             "steps": bool(ui.get("steps", True)),
             "cards": bool(ui.get("tool_cards", True)),

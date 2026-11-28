@@ -27,7 +27,8 @@ DEFAULTS: Dict[str, Any] = {
     "llama_server_path": "",       # llama-server.exe 路径，留空则自动在程序目录 / PATH 里找
     "context_size": 4096,          # 上下文长度（-c 参数），显存/内存不够就调小
     "threads": 6,                  # CPU 线程数
-    "gpu_layers": 0,               # 卸载到 GPU 的层数，0 = 纯 CPU（核显也建议先用 0）
+    "gpu_layers": 0,               # 卸载到 GPU 的层数，0 = 按自动模式决定
+    "gpu_backend": "auto",         # auto = 有 Vulkan 后端就开 GPU（失败自动退回 CPU）；cpu = 强制纯 CPU
     "port": 18080,                 # llama-server 本地端口
     "workspace": "",               # Agent 的文件工作目录，空则用用户主目录
     "base_workspace": "",          # 没进项目时用的工作目录（切项目后自动记住）

@@ -66,8 +66,11 @@ LIB_IMPORT = {
 class SettingsDialog(QDialog):
     """一个窗口管全部设置。保存后返回 True，调用方自己应用配置。"""
 
+    gpu_text = Signal(str)      # 检测线程 -> 界面（跨线程只走信号，别直接改控件）
+
     def __init__(self, cfg: Dict[str, Any], parent=None) -> None:
         super().__init__(parent)
+        self.gpu_text.connect(self._show_gpu)
         self.setWindowTitle("设置 · ShenXun Agent")
         # 按屏幕可用区域收一下：小屏 / 200% 缩放时也不会把「保存并应用」顶到屏幕外
         scr = QApplication.primaryScreen().availableGeometry() if QApplication.primaryScreen() else None
@@ -286,6 +289,28 @@ class SettingsDialog(QDialog):
         self.spin_ngl = QSpinBox()
         self.spin_ngl.setRange(0, 999)
         self.spin_ngl.setValue(int(self.cfg.get("gpu_layers", 0)))
+        self.spin_ngl.setToolTip("0 = 交给下面的「硬件加速」自己判断；填 99 = 全部层都放到显卡")
+
+        self.cmb_gpu = QComboBox()
+        self.cmb_gpu.addItem("自动（有独显就开 GPU，只有核显就走 CPU）", "auto")
+        self.cmb_gpu.addItem("强制 GPU（Vulkan）", "gpu")
+        self.cmb_gpu.addItem("强制纯 CPU（最稳、省显存）", "cpu")
+        idx = self.cmb_gpu.findData(str(self.cfg.get("gpu_backend", "auto")))
+        self.cmb_gpu.setCurrentIndex(max(0, idx))
+
+        gpu_row = QWidget()
+        gr = QHBoxLayout(gpu_row)
+        gr.setContentsMargins(0, 0, 0, 0)
+        gr.setSpacing(6)
+        self.btn_gpu = QPushButton("检测显卡")
+        self.btn_gpu.clicked.connect(self._check_gpu)
+        gr.addWidget(self.cmb_gpu, 1)
+        gr.addWidget(self.btn_gpu)
+
+        self.lbl_gpu = QLabel("点「检测显卡」看看这台机器能不能开硬件加速。")
+        self.lbl_gpu.setWordWrap(True)
+        self.lbl_gpu.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.lbl_gpu.setStyleSheet(f"color:{MUTED}; font-size:11px;")
 
         self.spin_port = QSpinBox()
         self.spin_port.setRange(1024, 65535)
@@ -304,11 +329,14 @@ class SettingsDialog(QDialog):
         form_l.addRow("模型文件", model_row)
         form_l.addRow("上下文", self.spin_ctx)
         form_l.addRow("CPU 线程", self.spin_threads)
+        form_l.addRow("硬件加速", gpu_row)
         form_l.addRow("GPU 层数", self.spin_ngl)
         form_l.addRow("端口", self.spin_port)
         form_l.addRow("llama-server", exe_row)
         box_local.addLayout(form_l)
-        self._hint(box_local, "16G 内存建议上下文 4096；GPU 层数 0 = 纯 CPU（核显也先 0）。")
+        box_local.addWidget(self.lbl_gpu)
+        self._hint(box_local, "16G 内存建议上下文 4096；显存不够时把 GPU 层数调小，或选「强制纯 CPU」。"
+                              "改动要重新启动本地推理才生效。")
 
         # ---- 扫描本机已跑起来的服务 ----
         box_scan = self._section(outer, "本地模型已在跑？扫一下就有 URL 和 Key")
@@ -492,6 +520,25 @@ class SettingsDialog(QDialog):
         p, _ = QFileDialog.getOpenFileName(self, "选择 llama-server.exe", "", "可执行文件 (*.exe);;所有文件 (*.*)")
         if p:
             self.ed_llama.setText(p)
+
+    def _check_gpu(self) -> None:
+        """查显卡 + 查 Vulkan 后端库在不在，顺便告诉用户怎么开。"""
+        self.btn_gpu.setEnabled(False)
+        self.lbl_gpu.setText("正在检测…")
+
+        def worker() -> None:
+            from . import hardware
+            try:
+                txt = hardware.describe(self.ed_llama.text().strip())
+            except Exception as e:
+                txt = f"检测失败：{type(e).__name__}: {e}"
+            self.gpu_text.emit(txt)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _show_gpu(self, txt: str) -> None:
+        self.lbl_gpu.setText(txt)
+        self.btn_gpu.setEnabled(True)
 
     def _fetch_models(self, kind: str, combo: QComboBox) -> None:
         base = self.ed_base.text().strip()
@@ -897,6 +944,7 @@ class SettingsDialog(QDialog):
             "context_size": self.spin_ctx.value(),
             "threads": self.spin_threads.value(),
             "gpu_layers": self.spin_ngl.value(),
+            "gpu_backend": self.cmb_gpu.currentData() or "auto",
             "port": self.spin_port.value(),
             "llama_server_path": self.ed_llama.text().strip(),
             "max_steps": self.spin_steps.value(),

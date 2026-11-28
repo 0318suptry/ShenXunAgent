@@ -6,8 +6,10 @@ import sys
 import zipfile
 from pathlib import Path
 
-DIST = Path(r"I:\新建文件夹\Doubao\chats\2026-11-27\ShenXunAgent\dist")
-OUT = Path(r"I:\新建文件夹\Doubao\chats\2026-11-27\ShenXunAgent\release")
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent
+DIST = ROOT / "dist"
+OUT = ROOT / "release"
 OUT.mkdir(parents=True, exist_ok=True)
 ZIP = OUT / "payload.zip"
 
@@ -20,6 +22,7 @@ CONFIG_TEMPLATE = {
     "context_size": 8192,
     "threads": 6,
     "gpu_layers": 0,
+    "gpu_backend": "auto",
     "port": 18080,
     "workspace": "",
     "base_workspace": "",

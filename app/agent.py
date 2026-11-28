@@ -106,6 +106,8 @@ class Agent:
                     temperature=float(self.cfg.get("temperature", 0.7)),
                     max_tokens=int(self.cfg.get("max_tokens", 2048)),
                     on_delta=on_delta,
+                    thinking=bool((self.cfg.get("features") or {}).get("thinking", True)),
+                    effort=str((self.cfg.get("features") or {}).get("thinking_effort", "medium")),
                 )
             except BackendError as e:
                 # 已经吐了一半的正文要留在界面上，不能因为报错就把它抹掉

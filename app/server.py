@@ -74,6 +74,7 @@ class LlamaServer:
         self.port: int = 0
         self.log_path: Path = data_dir() / "llama_server.log"
         self._log_file = None
+        self._gpu_note: str = ""
 
     # ---------- 状态 ----------
     @property
@@ -93,8 +94,13 @@ class LlamaServer:
         gpu_layers: int,
         preferred_port: int = 18080,
         server_exe: str = "",
+        gpu_backend: str = "auto",
     ) -> Tuple[bool, str]:
-        """启动推理服务并等到它就绪。返回 (成功?, 说明文字)。"""
+        """启动推理服务并等到它就绪。返回 (成功?, 说明文字)。
+
+        gpu_backend: auto = 有 Vulkan 后端就开 GPU（失败自动退回 CPU）；
+                     cpu  = 强制纯 CPU。
+        """
         if self.alive:
             return True, "本地推理已在运行。"
 
@@ -114,40 +120,80 @@ class LlamaServer:
 
         self.port = pick_port(int(preferred_port) or 18080)
 
-        cmd = [
-            exe,
-            "-m", str(model),
-            "--host", "127.0.0.1",
-            "--port", str(self.port),
-            "-c", str(int(context_size)),
-            "-t", str(int(threads)),
-            "-ngl", str(int(gpu_layers)),
-            "--jinja",                 # 必须：启用聊天模板与工具调用
-        ]
+        # ---- 决定这一轮到底用 GPU 还是 CPU ----
+        from . import hardware
+        mode = str(gpu_backend or "auto").lower()
+        vk_ok, vk_note = hardware.vulkan_ready(exe)
+        self._gpu_note = ""
+        if mode == "cpu":
+            want_gpu = False
+        elif mode == "gpu":
+            want_gpu = vk_ok
+            if not vk_ok:
+                self._gpu_note = "没找到 Vulkan 后端库，本次改用 CPU（" + vk_note + "）"
+        else:
+            want_gpu, why = hardware.prefer_gpu(exe)
+            if not want_gpu:
+                self._gpu_note = why
+        ngl = int(gpu_layers)
+        if want_gpu:
+            if ngl <= 0:            # 自动模式没手动填层数，就按「全部卸载」来
+                ngl = 99
+        else:
+            ngl = 0
 
-        # 把服务端日志写到文件，出问题好排查（也给 UI 显示最后几行）
-        try:
-            self._log_file = open(self.log_path, "w", encoding="utf-8", errors="replace")
-        except Exception:
-            self._log_file = None
+        attempts = [(ngl, want_gpu and ngl > 0)]
+        if ngl > 0:                 # 先试 GPU，挂了就退回 CPU，绝不让用户开不了机
+            attempts.append((0, False))
 
-        try:
-            self.proc = subprocess.Popen(
-                cmd,
-                stdout=self._log_file if self._log_file else subprocess.DEVNULL,
-                stderr=subprocess.STDOUT if self._log_file else subprocess.DEVNULL,
-                cwd=str(app_dir()),
-                creationflags=CREATE_NO_WINDOW,
-            )
-        except Exception as e:
-            return False, f"启动 llama-server 失败：{e}"
+        last_msg = ""
+        for layers, use_gpu in attempts:
+            cmd = [
+                exe,
+                "-m", str(model),
+                "--host", "127.0.0.1",
+                "--port", str(self.port),
+                "-c", str(int(context_size)),
+                "-t", str(int(threads)),
+                "-ngl", str(int(layers)),
+                "--jinja",                 # 必须：启用聊天模板与工具调用
+            ]
+            if not use_gpu:
+                cmd += ["--device", "none"]
 
-        ok, msg = self._wait_ready(timeout=300)
-        if not ok:
+            # 把服务端日志写到文件，出问题好排查（也给 UI 显示最后几行）
+            try:
+                self._log_file = open(self.log_path, "w", encoding="utf-8", errors="replace")
+            except Exception:
+                self._log_file = None
+
+            try:
+                self.proc = subprocess.Popen(
+                    cmd,
+                    stdout=self._log_file if self._log_file else subprocess.DEVNULL,
+                    stderr=subprocess.STDOUT if self._log_file else subprocess.DEVNULL,
+                    cwd=str(app_dir()),
+                    creationflags=CREATE_NO_WINDOW,
+                )
+            except Exception as e:
+                last_msg = f"启动 llama-server 失败：{e}"
+                continue
+
+            ok, msg = self._wait_ready(timeout=300)
+            if ok:
+                backend = "GPU（Vulkan）" if use_gpu else "CPU"
+                extra = f"，{ngl} 层卸载到显卡" if use_gpu else ""
+                if not use_gpu and self._gpu_note:
+                    extra = "，" + self._gpu_note
+                return True, (f"本地推理已就绪（端口 {self.port}，上下文 {context_size}，"
+                              f"后端 {backend}{extra}）。")
+            last_msg = msg
             tail = self.log_tail()
             self.stop()
-            return False, msg + ("\n\n服务端日志：\n" + tail if tail else "")
-        return True, f"本地推理已就绪（端口 {self.port}，上下文 {context_size}）。"
+            if not use_gpu:
+                last_msg = msg + ("\n\n服务端日志：\n" + tail if tail else "")
+
+        return False, last_msg
 
     def _wait_ready(self, timeout: int = 300) -> Tuple[bool, str]:
         """轮询 /health，最多等 5 分钟（大模型首次加载很慢）。"""

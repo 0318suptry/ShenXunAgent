@@ -11,7 +11,7 @@ ROOT = HERE.parent
 REL = ROOT / "release"
 CSC = r"C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
 ICON = ROOT / "assets" / "icon.ico"
-VERSION = "1.0.3"
+VERSION = "1.0.4"
 
 
 def run(cmd):

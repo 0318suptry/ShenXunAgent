@@ -17,7 +17,7 @@ using Microsoft.Win32;
 static class Const
 {
     public const string AppName = "深寻 ShenXun Agent";
-    public const string Version = "1.0.3";
+    public const string Version = "1.0.4";
     public const string RegKey = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\ShenXunAgent";
     public const string MainExe = @"主文件\ShenXunAgent.exe";
     public const string UninstName = "卸载深寻.exe";

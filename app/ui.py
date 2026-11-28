@@ -34,7 +34,8 @@ from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog,
     QFormLayout, QFrame, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget,
     QListWidgetItem, QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QPushButton,
-    QScrollArea, QSizePolicy, QSpinBox, QSplitter, QToolButton, QVBoxLayout, QWidget,
+    QScrollArea, QSizePolicy, QSpinBox, QSplitter, QTextBrowser, QToolButton,
+    QVBoxLayout, QWidget,
 )
 
 try:  # 录音优先用 QtMultimedia；Essentials 版常常没这个模块，就用 sounddevice 兜底
@@ -80,6 +81,7 @@ ACCENT = "#4D6BFE"
 ACCENT_DIM = "#35499B"
 TEXT = "#E8EEFC"
 MUTED = "#8EA3C8"
+LINE = "#25334F"
 AMBER = "#FFC857"
 GREEN = "#3ED598"
 RED = "#FF6B7A"
@@ -569,6 +571,104 @@ class ToolCard(QFrame):
         self.layout().addWidget(pic)
 
 
+class SearchResultsDialog(QDialog):
+    """把这次联网搜到的东西摊开：标题、链接、摘要、正文节选。"""
+
+    def __init__(self, data: Dict[str, Any], parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("联网搜索详情")
+        self.resize(820, 640)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(14, 12, 14, 12)
+        lay.setSpacing(8)
+
+        q = str(data.get("query") or "")
+        head = QLabel(f"搜索词：{q}　·　检索时间 {data.get('at', '')}")
+        head.setStyleSheet(f"color:{MUTED}; font-size:12px;")
+        head.setWordWrap(True)
+        lay.addWidget(head)
+
+        view = QTextBrowser()
+        view.setOpenExternalLinks(True)
+        view.setStyleSheet(
+            f"QTextBrowser {{ background:{PANEL2}; color:{TEXT}; border:1px solid {LINE};"
+            f" border-radius:8px; padding:8px; font-size:13px; }}"
+        )
+        view.setHtml(_search_html(data))
+        lay.addWidget(view, 1)
+
+        btns = QDialogButtonBox(QDialogButtonBox.Close)
+        btns.button(QDialogButtonBox.Close).setText("关掉")
+        btns.rejected.connect(self.reject)
+        lay.addWidget(btns)
+
+
+def _search_html(data: Dict[str, Any]) -> str:
+    """拼成深色可读的 HTML，链接点了用系统浏览器打开。"""
+    esc = html.escape
+    parts = ['<div style="font-family:Microsoft YaHei; line-height:1.7;">']
+    res = data.get("results") or []
+    parts.append(f"<h3 style='color:{ACCENT}; margin:0 0 8px 0;'>搜到的 {len(res)} 条结果</h3>")
+    for i, it in enumerate(res, 1):
+        title = esc(str(it.get("title") or "（无标题）"))
+        url = str(it.get("url") or "")
+        snip = esc(str(it.get("snippet") or "")[:300])
+        parts.append(
+            f"<p style='margin:0 0 12px 0;'><b style='color:{TEXT};'>[{i}] {title}</b><br>"
+            f"<a href='{esc(url)}' style='color:{ACCENT};'>{esc(url)}</a><br>"
+            f"<span style='color:{MUTED};'>{snip}</span></p>"
+        )
+    pages = data.get("pages") or []
+    if pages:
+        parts.append(f"<hr><h3 style='color:{ACCENT}; margin:8px 0;'>读到的正文节选（{len(pages)} 篇）</h3>")
+        for pg in pages:
+            body = esc(str(pg.get("text") or ""))
+            link = esc(str(pg.get("url") or ""))
+            parts.append(
+                f"<p style='margin:0 0 6px 0;'><b>{esc(str(pg.get('title') or ''))}</b>"
+                f"　<a href='{link}' style='color:{ACCENT};'>原文</a></p>"
+                f"<pre style='white-space:pre-wrap; color:#C9D6EF; background:#101A2C;"
+                f" padding:10px; border-radius:6px; font-size:12px;'>{body}</pre>"
+            )
+    parts.append("</div>")
+    return "".join(parts)
+
+
+class SearchLine(QWidget):
+    """聊天流里的“联网搜索”一行：摘要 + 一个能点开看详情的按钮。"""
+
+    def __init__(self, text: str, data: Dict[str, Any]):
+        super().__init__()
+        self._data = data
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(2)
+        self.lbl = QLabel(text)
+        self.lbl.setAlignment(Qt.AlignCenter)
+        self.lbl.setWordWrap(True)
+        self.lbl.setStyleSheet(f"color:{MUTED}; font-size:11px; background:transparent;")
+        lay.addWidget(self.lbl)
+
+        n = len(data.get("results") or [])
+        btn = QPushButton(f"🔍 查看搜到的 {n} 条结果" if n else "🔍 查看搜索详情")
+        btn.setCursor(Qt.PointingHandCursor)
+        btn.setStyleSheet(
+            f"QPushButton {{ color:{ACCENT}; background:transparent; border:none;"
+            f" font-size:11px; padding:2px 8px; }}"
+            f"QPushButton:hover {{ color:{TEXT}; text-decoration:underline; }}"
+        )
+        btn.clicked.connect(lambda: SearchResultsDialog(self._data, self).exec())
+        row = QHBoxLayout()
+        row.setContentsMargins(0, 0, 0, 0)
+        row.addStretch(1)
+        row.addWidget(btn)
+        row.addStretch(1)
+        lay.addLayout(row)
+
+    def set_max_width(self, width: int) -> None:
+        self.setMaximumWidth(max(300, int(width * 0.9)))
+
+
 class SystemLine(QLabel):
     """居中灰字：步数、提示。"""
 
@@ -646,6 +746,11 @@ class ChatView(QScrollArea):
 
     def add_system(self, text: str) -> SystemLine:
         w = SystemLine(text)
+        self._insert(w)
+        return w
+
+    def add_search_info(self, text: str, data: Dict[str, Any]) -> SearchLine:
+        w = SearchLine(text, data)
         self._insert(w)
         return w
 
@@ -1285,6 +1390,18 @@ class App(QMainWindow):
         self.btn_mic.setVisible(AUDIO_AVAILABLE)
         row.addWidget(self.btn_mic)
 
+        # ---- 思考强度：直接放在输入栏，随手就能切 ----
+        self.cmb_think = QComboBox()
+        self.cmb_think.addItem("🧠 思考：关", "off")
+        self.cmb_think.addItem("🧠 思考：低", "low")
+        self.cmb_think.addItem("🧠 思考：中", "medium")
+        self.cmb_think.addItem("🧠 思考：高", "high")
+        self.cmb_think.setFixedWidth(112)
+        self.cmb_think.setToolTip("思考强度：关 = 不要思考过程（最省 token）；高 = 想得更久更细")
+        self.cmb_think.setCurrentIndex(self._think_index())
+        self.cmb_think.currentIndexChanged.connect(self._on_think_changed)
+        row.addWidget(self.cmb_think)
+
         hint = QLabel("Ctrl+Enter 发送 · Enter 换行")
         hint.setObjectName("hint")
         row.addWidget(hint)
@@ -1630,7 +1747,10 @@ class App(QMainWindow):
             self._set_chip("出错", RED)
             self.statusBar().showMessage("出错")
         elif kind == "info":
-            self.chat.add_system(text)
+            if meta.get("search"):
+                self.chat.add_search_info(text, meta["search"])
+            else:
+                self.chat.add_system(text)
         elif kind == "splash":
             self._splash_begin(text or "正在加载模型…")
         elif kind == "splash_done":
@@ -1761,7 +1881,7 @@ class App(QMainWindow):
             try:
                 g = wsmod.gather(q, count=6, pages=int(feats.get("search_pages", 3) or 3))
                 search_block = wsmod.to_context(g)
-                self.bridge.event.emit("info", "🌐 " + wsmod.brief(g), {})
+                self.bridge.event.emit("info", "🌐 " + wsmod.brief(g), {"search": g})
             except Exception as e:
                 self.bridge.event.emit("info", f"🌐 联网搜索失败：{type(e).__name__}", {})
 
@@ -1847,6 +1967,7 @@ class App(QMainWindow):
                 gpu_layers=int(self.cfg.get("gpu_layers", 0)),
                 preferred_port=int(self.cfg.get("port", 18080)),
                 server_exe=self.cfg.get("llama_server_path", ""),
+                gpu_backend=str(self.cfg.get("gpu_backend", "auto")),
             )
             self.bridge.event.emit("splash_done", "", {})
             if not ok:
@@ -1888,6 +2009,7 @@ class App(QMainWindow):
                 gpu_layers=int(self.cfg.get("gpu_layers", 0)),
                 preferred_port=int(self.cfg.get("port", 18080)),
                 server_exe=self.cfg.get("llama_server_path", ""),
+                gpu_backend=str(self.cfg.get("gpu_backend", "auto")),
             )
             if ok:
                 self.bridge.event.emit("splash_done", "", {})
@@ -1949,6 +2071,35 @@ class App(QMainWindow):
                 if mode == "chat" else
                 "工作 Agent · 会自己调工具干活"
             )
+        self._sync_think_combo()
+
+    # ---- 思考强度（输入栏那个下拉） ----
+    def _think_index(self) -> int:
+        feats = self.cfg.get("features") or {}
+        if not bool(feats.get("thinking", True)):
+            return 0
+        return {"low": 1, "medium": 2, "high": 3}.get(str(feats.get("thinking_effort", "medium")), 2)
+
+    def _sync_think_combo(self) -> None:
+        if not hasattr(self, "cmb_think"):
+            return
+        self.cmb_think.blockSignals(True)
+        self.cmb_think.setCurrentIndex(self._think_index())
+        self.cmb_think.blockSignals(False)
+
+    def _on_think_changed(self, _idx: int = -1) -> None:
+        data = str(self.cmb_think.currentData() or "medium")
+        feats = dict(self.cfg.get("features") or {})
+        feats["thinking"] = data != "off"
+        if data != "off":
+            feats["thinking_effort"] = data
+        self.cfg["features"] = feats
+        try:
+            cfgmod.save_config(self.cfg)
+        except Exception:
+            pass
+        label = {"off": "关", "low": "低", "medium": "中", "high": "高"}.get(data, "中")
+        self.statusBar().showMessage(f"思考强度：{label}（下一句起生效）")
 
     def _on_mode_changed(self, idx: int) -> None:
         self.cfg["mode"] = "chat" if idx == 1 else "agent"

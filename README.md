@@ -1,7 +1,38 @@
-# 深寻 · ShenXun Agent（Windows 本机版）
+# 深寻 · ShenXun Agent
 
-一个真正能在你电脑上干活的桌面 Agent：选本地 GGUF、跑工具循环、右边看得见每一步。
-双击 `ShenXunAgent.exe` 就能用，不联网也能聊天，联网只服务于搜索工具。
+**一个能在 Windows 上真正干活的桌面 AI Agent：本地 GGUF（llama.cpp / Ollama）推理、工具调用循环、每一步都看得见、断网也能聊。**
+**A Windows desktop AI agent that actually does the work: local GGUF (llama.cpp / Ollama) inference, a real tool-calling loop, every step visible, works offline.**
+
+[![Release](https://img.shields.io/badge/release-1.0.4-4D6BFE)](https://github.com/0318suptry/ShenXunAgent/releases/latest)
+[![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11-0A1120)](https://github.com/0318suptry/ShenXunAgent/releases/latest)
+[![Python](https://img.shields.io/badge/PySide6-Qt6-3ED598)](https://www.qt.io/qt-for-python)
+[![Local](https://img.shields.io/badge/inference-local%20GGUF-FFC857)](#)
+[![Offline](https://img.shields.io/badge/offline-yes-8EA3C8)](#)
+
+> **关键词 / Keywords**：`desktop agent` · `AI agent` · `llama.cpp` · `Ollama` · `GGUF` · `local LLM` · `offline AI assistant`
+> · `tool calling` · `DeepSeek` · `Qwen` · `PySide6` · `Windows desktop app` · `本地大模型` · `桌面智能体` · `工具调用` · `联网搜索` · `Vulkan` · `硬件加速`
+
+**下载即用，不用装 Python**：[Releases](https://github.com/0318suptry/ShenXunAgent/releases/latest) 里两个文件——
+`ShenXunSetup-1.0.4.exe`（安装版，约 185MB）或 `ShenXunAgent-1.0.4-portable.zip`（免安装，解压双击即开）。
+安装包内置 Python 3.13 运行时、llama.cpp 全套运行库（CPU + Vulkan 后端）、VC 运行库，拷到 U 盘也能跑。
+
+**它能干什么**（这些都是实装的，不是路线图）：
+
+| 能力 | 说明 |
+|---|---|
+| 本地推理 | 选一个 `.gguf` 就能离线聊，llama-server 自动起停；也支持 OpenRouter / 任意 OpenAI 兼容接口 |
+| 工具调用 | smolagents 工具循环：读写文件、跑 Python、列目录、联网搜索，最多 N 步，可中断 |
+| 看得见 | 思考过程可折叠、工具卡片显示参数与返回值、逐字吐字、tok/s 统计 |
+| 联网搜索 | 360 / 百度 / Bing 三引擎带评分融合，抓正文再答，**搜完能点开看它到底读了哪些网页** |
+| 硬件加速 | Vulkan 后端，设置里可切 自动 / 强制 GPU / 强制 CPU，GPU 起不来自动退回 CPU |
+| 思考强度 | 输入栏直接切 关 / 低 / 中 / 高，普通对话与 Agent 都生效 |
+| 本地服务扫描 | 扫本机 11434 / 1234 / 8080 / 18080 等端口，直接给出别的客户端要填的 Base URL + Key + 模型名 |
+
+![主界面：工作 Agent 调用工具、聊天流里看得见每一步](docs/screens/main.png)
+
+![设置页：本地 GGUF 参数与硬件加速检测](docs/screens/gpu.png)
+
+![联网搜索详情：每条结果的标题、链接、摘要与正文节选](docs/screens/search.png)
 
 ---
 
